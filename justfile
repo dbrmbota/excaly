@@ -7,13 +7,20 @@ build:
     CGO_ENABLED=0 go build -o excaly ./cmd/excaly
 
 # Run the Go test suite with the race detector.
-test:
+test-go:
     go test -race ./...
 
-# Run golangci-lint and govulncheck.
-lint:
+# Run all test suites.
+test: test-go
+
+# Run Go config verification, linting, and vulnerability scanning.
+lint-go:
+    golangci-lint config verify
     golangci-lint run ./...
     go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+# Run all lint and static checks.
+lint: lint-go
 
 # Run all quality gates and verify the binary compiles.
 check: lint test build
