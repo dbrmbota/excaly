@@ -6,14 +6,14 @@ default:
 build:
     CGO_ENABLED=0 go build -o excaly ./cmd/excaly
 
-# Run the Go test suite.
+# Run the Go test suite with the race detector.
 test:
-    go test ./...
+    go test -race ./...
 
-# Fail on unformatted Go files, then run go vet.
+# Run golangci-lint and govulncheck.
 lint:
-    @if [ -n "$(gofmt -l .)" ]; then gofmt -l . >&2; exit 1; fi
-    go vet ./...
+    golangci-lint run ./...
+    go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
 # Run all quality gates and verify the binary compiles.
 check: lint test build
