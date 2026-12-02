@@ -2,16 +2,24 @@
 default:
     @just --list
 
-# Build the static excaly binary into ./excaly.
-build:
+# Build the frontend assets into web/dist.
+build-web:
+    pnpm --dir web build
+
+# Build the static excaly binary into ./excaly after building the web assets.
+build: build-web
     CGO_ENABLED=0 go build -o excaly ./cmd/excaly
 
 # Run the Go test suite with the race detector.
 test-go:
     go test -race ./...
 
+# Run the web test suite once.
+test-web:
+    pnpm --dir web test
+
 # Run all test suites.
-test: test-go
+test: test-go test-web
 
 # Run Go config verification, linting, and vulnerability scanning.
 lint-go:
@@ -19,12 +27,33 @@ lint-go:
     golangci-lint run ./...
     go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
+# Run web linting and strict type checking.
+lint-web:
+    pnpm --dir web lint
+    pnpm --dir web typecheck
+
 # Run all lint and static checks.
-lint: lint-go
+lint: lint-go lint-web
 
 # Run all quality gates and verify the binary compiles.
 check: lint test build
 
-# Remove the built binary. Never touches web/dist/.gitkeep.
+# Start the Vite dev server alone for frontend work.
+dev-web:
+    pnpm --dir web dev
+
+# Start excaly for FILE and the Vite dev server with HMR, stopping both on exit.
+dev file:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    trap 'kill 0' EXIT
+    api_port="${EXCALY_DEV_API_PORT:-3001}"
+    web_port="${EXCALY_DEV_WEB_PORT:-5173}"
+    go run ./cmd/excaly open "{{file}}" --port "$api_port" --no-open &
+    EXCALY_API_TARGET="http://127.0.0.1:${api_port}" pnpm --dir web dev --host 127.0.0.1 --port "$web_port" &
+    wait
+
+# Remove the built binary and generated web assets. Keeps web/dist/.gitkeep.
 clean:
     rm -f excaly
+    find web/dist -mindepth 1 ! -name '.gitkeep' -delete
