@@ -1,0 +1,267 @@
+// Package server exposes one sync.File over a loopback-only HTTP and SSE API.
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+
+	filesync "github.com/dbrmbota/excaly/internal/sync"
+	"github.com/dbrmbota/excaly/web"
+)
+
+const (
+	DefaultMaxBodyBytes      int64 = 64 << 20 // 64 MiB
+	DefaultKeepaliveInterval       = 25 * time.Second
+	DefaultReadHeaderTimeout       = 10 * time.Second
+	DefaultIdleTimeout             = 2 * time.Minute
+	SessionCookieName              = "excaly_session"
+)
+
+var ErrMissingAssets = errors.New("frontend assets not built: index.html missing")
+
+type config struct {
+	port              int
+	staticFS          fs.FS
+	apiOnly           bool
+	logger            *slog.Logger
+	keepaliveInterval time.Duration
+	maxBodyBytes      int64
+	testSaveDebounce  time.Duration
+}
+
+type Option func(*config)
+
+// WithPort uses 0 for an ephemeral port; Listen rejects values outside 0..65535.
+func WithPort(port int) Option {
+	return func(cfg *config) {
+		cfg.port = port
+	}
+}
+
+// WithStaticFS expects index.html at the root; nil selects the embedded web/dist.
+func WithStaticFS(fsys fs.FS) Option {
+	return func(cfg *config) {
+		cfg.staticFS = fsys
+	}
+}
+
+// WithAPIOnly makes non-API routes return 503 and skips the index.html check.
+func WithAPIOnly() Option {
+	return func(cfg *config) {
+		cfg.apiOnly = true
+	}
+}
+
+// WithLogger maps nil to a discard logger.
+func WithLogger(logger *slog.Logger) Option {
+	return func(cfg *config) {
+		if logger == nil {
+			logger = slog.New(slog.DiscardHandler)
+		}
+		cfg.logger = logger
+	}
+}
+
+// WithKeepaliveInterval ignores d <= 0.
+func WithKeepaliveInterval(d time.Duration) Option {
+	return func(cfg *config) {
+		if d > 0 {
+			cfg.keepaliveInterval = d
+		}
+	}
+}
+
+// WithMaxBodyBytes ignores n <= 0.
+func WithMaxBodyBytes(n int64) Option {
+	return func(cfg *config) {
+		if n > 0 {
+			cfg.maxBodyBytes = n
+		}
+	}
+}
+
+// WithTestSaveDebounce ignores d <= 0.
+func WithTestSaveDebounce(d time.Duration) Option {
+	return func(cfg *config) {
+		if d > 0 {
+			cfg.testSaveDebounce = d
+		}
+	}
+}
+
+func defaultConfig() config {
+	return config{
+		logger:            slog.New(slog.DiscardHandler),
+		keepaliveInterval: DefaultKeepaliveInterval,
+		maxBodyBytes:      DefaultMaxBodyBytes,
+	}
+}
+
+type Server struct {
+	file              *filesync.File
+	broker            *filesync.Broker
+	cfg               config
+	token             string
+	addr              string
+	listener          net.Listener
+	httpServer        *http.Server
+	handler           http.Handler
+	sseDone           chan struct{}
+	stopSSEOnce       sync.Once
+	closeListenerOnce sync.Once
+	closeListenerErr  error
+}
+
+// Listen binds 127.0.0.1 eagerly so Addr, Host, and Origin are fixed at construction.
+func Listen(file *filesync.File, broker *filesync.Broker, opts ...Option) (*Server, error) {
+	cfg := defaultConfig()
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	if file == nil {
+		return nil, errors.New("server: file is nil")
+	}
+	if broker == nil {
+		return nil, errors.New("server: broker is nil")
+	}
+	if cfg.port < 0 || cfg.port > 65535 {
+		return nil, fmt.Errorf("server: port %d out of range", cfg.port)
+	}
+	if !cfg.apiOnly {
+		if cfg.staticFS == nil {
+			dist, err := fs.Sub(web.FS, "dist")
+			if err != nil {
+				return nil, err
+			}
+			cfg.staticFS = dist
+		}
+		if err := validateStaticFS(cfg.staticFS); err != nil {
+			return nil, err
+		}
+	}
+	token, err := generateSecret()
+	if err != nil {
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.port)))
+	if err != nil {
+		return nil, err
+	}
+
+	addr := ln.Addr().String()
+	s := &Server{
+		file:     file,
+		broker:   broker,
+		cfg:      cfg,
+		token:    token,
+		addr:     addr,
+		listener: ln,
+		sseDone:  make(chan struct{}),
+	}
+	s.handler = hostCheck(addr)(originCheck("http://" + addr)(authGate(token)(s.routes())))
+	s.httpServer = &http.Server{
+		Handler:           s.handler,
+		ReadHeaderTimeout: DefaultReadHeaderTimeout,
+		IdleTimeout:       DefaultIdleTimeout,
+		ErrorLog:          slog.NewLogLogger(cfg.logger.Handler(), slog.LevelWarn),
+	}
+	return s, nil
+}
+
+func (s *Server) Addr() string {
+	return s.addr
+}
+
+func (s *Server) URL() string {
+	return "http://" + s.addr + "/"
+}
+
+func (s *Server) AuthURL() string {
+	return s.URL() + "?token=" + s.token
+}
+
+func (s *Server) Token() string {
+	return s.token
+}
+
+func (s *Server) Handler() http.Handler {
+	return s.handler
+}
+
+func (s *Server) Serve() error {
+	err := s.httpServer.Serve(s.listener)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+// Shutdown closes SSE streams before draining; the listener is closed even without Serve.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.stopSSE()
+	err := s.httpServer.Shutdown(ctx)
+	if closeErr := s.closeListener(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+func (s *Server) Close() error {
+	s.stopSSE()
+	err := s.httpServer.Close()
+	if closeErr := s.closeListener(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+func (s *Server) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/file", s.handleGetFile)
+	mux.HandleFunc("PUT /api/file", s.handlePutFile)
+	mux.HandleFunc("GET /api/events", s.handleEvents)
+	mux.HandleFunc("/api/", s.handleAPINotFound)
+	page := s.handleStatic
+	if s.cfg.apiOnly {
+		page = s.handleAPIOnly
+	}
+	// Method-less "/" avoids a mux conflict with "/api/"; the method check moves here.
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		page(w, r)
+	})
+	return mux
+}
+
+func (s *Server) stopSSE() {
+	s.stopSSEOnce.Do(func() { close(s.sseDone) })
+}
+
+// closeListener treats an already-closed listener as success, since Serve or Shutdown may have closed it.
+func (s *Server) closeListener() error {
+	s.closeListenerOnce.Do(func() {
+		if err := s.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			s.closeListenerErr = err
+		}
+	})
+	return s.closeListenerErr
+}
+
+func validateStaticFS(fsys fs.FS) error {
+	info, err := fs.Stat(fsys, "index.html")
+	if errors.Is(err, fs.ErrNotExist) || (err == nil && info.IsDir()) {
+		return ErrMissingAssets
+	}
+	return err
+}
