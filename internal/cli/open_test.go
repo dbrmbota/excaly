@@ -8,8 +8,10 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -459,7 +461,6 @@ func TestOpenServesLoopbackAndStopsCleanly(t *testing.T) {
 		t.Errorf("scene event data = %q, want edited element", data)
 	}
 
-	client.CloseIdleConnections()
 	if err := run.stop(t); err != nil {
 		t.Fatalf("ExecuteContext() error = %v, want nil", err)
 	}
@@ -473,6 +474,30 @@ func TestOpenServesLoopbackAndStopsCleanly(t *testing.T) {
 		t.Errorf("browser opened %v, want [%s]", urls, authURL)
 	}
 	openTestWaitClosed(t, events)
+}
+
+func TestOpenShutdownNotBlockedByUnusedConnection(t *testing.T) {
+	run := startOpenRun(t, newRootCmd(BuildInfo{}, openTestDeps(&fakeBrowser{})), "open", openTestScenePath(t), "--no-open")
+	authURL := run.authURL(t)
+	u, err := url.Parse(authURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("tcp", u.Host)
+	if err != nil {
+		t.Fatalf("net.Dial() error: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	// Accept is asynchronous; settle so the server has the connection in StateNew.
+	time.Sleep(100 * time.Millisecond)
+
+	start := time.Now()
+	if err := run.stop(t); err != nil {
+		t.Fatalf("ExecuteContext() error = %v, want nil", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("stop took %s with one unused connection, want under 2s", elapsed)
+	}
 }
 
 func TestOpenNoOpenSkipsBrowser(t *testing.T) {
@@ -495,7 +520,6 @@ func TestOpenBrowserFailureWarnsAndKeepsServing(t *testing.T) {
 	if status, body := openTestGet(t, client, openTestBase(authURL)+"api/file"); status != http.StatusOK {
 		t.Fatalf("GET /api/file status = %d, body %q; want 200 after browser failure", status, body)
 	}
-	client.CloseIdleConnections()
 	if err := run.stop(t); err != nil {
 		t.Fatalf("ExecuteContext() error = %v, want nil", err)
 	}
@@ -521,7 +545,6 @@ func TestOpenDevServesAPIOnlyWithoutBuiltAssets(t *testing.T) {
 	if status, _ := openTestGet(t, client, base); status != http.StatusServiceUnavailable {
 		t.Errorf("GET / status = %d, want 503 in API-only mode", status)
 	}
-	client.CloseIdleConnections()
 	if err := run.stop(t); err != nil {
 		t.Fatalf("ExecuteContext() error = %v, want nil", err)
 	}

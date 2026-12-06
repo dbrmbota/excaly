@@ -118,6 +118,9 @@ type Server struct {
 	stopSSEOnce       sync.Once
 	closeListenerOnce sync.Once
 	closeListenerErr  error
+	connMu            sync.Mutex
+	newConns          map[net.Conn]struct{}
+	shuttingDown      bool
 }
 
 // Listen binds 127.0.0.1 eagerly so Addr, Host, and Origin are fixed at construction.
@@ -165,6 +168,7 @@ func Listen(file *filesync.File, broker *filesync.Broker, opts ...Option) (*Serv
 		addr:     addr,
 		listener: ln,
 		sseDone:  make(chan struct{}),
+		newConns: make(map[net.Conn]struct{}),
 	}
 	s.handler = hostCheck(addr)(originCheck("http://" + addr)(authGate(token)(s.routes())))
 	s.httpServer = &http.Server{
@@ -172,6 +176,7 @@ func Listen(file *filesync.File, broker *filesync.Broker, opts ...Option) (*Serv
 		ReadHeaderTimeout: DefaultReadHeaderTimeout,
 		IdleTimeout:       DefaultIdleTimeout,
 		ErrorLog:          slog.NewLogLogger(cfg.logger.Handler(), slog.LevelWarn),
+		ConnState:         s.trackConn,
 	}
 	return s, nil
 }
@@ -207,6 +212,7 @@ func (s *Server) Serve() error {
 // Shutdown closes SSE streams before draining; the listener is closed even without Serve.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.stopSSE()
+	s.closeUnusedConns()
 	err := s.httpServer.Shutdown(ctx)
 	if closeErr := s.closeListener(); err == nil {
 		err = closeErr
@@ -256,6 +262,33 @@ func (s *Server) closeListener() error {
 		}
 	})
 	return s.closeListenerErr
+}
+
+// trackConn closes a StateNew conn that arrives after shutdown started. net/http counts
+// StateNew conns as busy for 5s, so Shutdown would otherwise stall on them.
+func (s *Server) trackConn(conn net.Conn, state http.ConnState) {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if state != http.StateNew {
+		delete(s.newConns, conn)
+		return
+	}
+	if s.shuttingDown {
+		_ = conn.Close()
+		return
+	}
+	s.newConns[conn] = struct{}{}
+}
+
+// closeUnusedConns closes StateNew conns, which have not sent a request yet.
+func (s *Server) closeUnusedConns() {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	s.shuttingDown = true
+	for conn := range s.newConns {
+		_ = conn.Close()
+		delete(s.newConns, conn)
+	}
 }
 
 func validateStaticFS(fsys fs.FS) error {

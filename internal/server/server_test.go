@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
@@ -233,4 +234,37 @@ func TestEndToEndWatcherBrokerSSE(t *testing.T) {
 	}
 	assertSceneData(t, data, 4, validContent)
 	assertNoSSEFrame(t, reader, 300*time.Millisecond)
+}
+
+func TestShutdownDoesNotWaitForUnusedConnection(t *testing.T) {
+	file := openFile(t, validScene)
+	srv := listen(t, file, newBroker(file))
+	startServing(srv)
+
+	conn, err := net.Dial("tcp", srv.Addr())
+	if err != nil {
+		t.Fatalf("net.Dial() error: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	// Accept is asynchronous; settle so the server has the connection in StateNew.
+	time.Sleep(100 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := srv.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown() error = %v, want nil", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("Shutdown() took %s with one unused connection, want under 1s", elapsed)
+	}
+
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = conn.Read(make([]byte, 1))
+	var netErr net.Error
+	if err == nil || (errors.As(err, &netErr) && netErr.Timeout()) {
+		t.Errorf("unused connection still open after Shutdown: %v", err)
+	}
 }
