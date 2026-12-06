@@ -15,7 +15,7 @@ func NewBroker(initialRev int64) *Broker {
 	return &Broker{lastRev: initialRev, subs: make(map[chan State]struct{})}
 }
 
-// Subscribe's unsubscribe func is idempotent and closes the channel.
+// Subscribe returned unsubscribe func is idempotent and closes the channel.
 func (b *Broker) Subscribe() (<-chan State, func()) {
 	ch := make(chan State, 1)
 	b.mu.Lock()

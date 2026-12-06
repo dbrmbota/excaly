@@ -2,6 +2,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -17,19 +18,28 @@ type BuildInfo struct {
 // NewRootCmd returns the excaly root command. It does not register --version or -v;
 // use the version subcommand instead.
 func NewRootCmd(info BuildInfo) *cobra.Command {
-	root := &cobra.Command{
-		Use:          "excaly",
-		Short:        "Edit .excalidraw files in your browser, in sync with disk",
-		SilenceUsage: true,
-	}
-	root.AddCommand(newVersionCmd(info))
-	return root
+	return newRootCmd(info, defaultOpenDeps())
 }
 
 // Execute runs the excaly root command with the given build metadata. Cobra prints
 // any returned error, so callers must not print it again.
 func Execute(info BuildInfo) error {
-	return NewRootCmd(info).Execute()
+	return ExecuteContext(context.Background(), info)
+}
+
+// ExecuteContext stops a running open gracefully when ctx is cancelled.
+func ExecuteContext(ctx context.Context, info BuildInfo) error {
+	return newRootCmd(info, defaultOpenDeps()).ExecuteContext(ctx)
+}
+
+func newRootCmd(info BuildInfo, deps openDeps) *cobra.Command {
+	root := &cobra.Command{
+		Use:          "excaly",
+		Short:        "Edit .excalidraw files in your browser, in sync with disk",
+		SilenceUsage: true,
+	}
+	root.AddCommand(newVersionCmd(info), newOpenCmd(deps))
+	return root
 }
 
 func newVersionCmd(info BuildInfo) *cobra.Command {

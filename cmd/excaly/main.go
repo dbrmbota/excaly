@@ -2,7 +2,10 @@
 package main
 
 import (
+	"context"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/dbrmbota/excaly/internal/cli"
 )
@@ -14,7 +17,14 @@ var (
 )
 
 func main() {
-	if err := cli.Execute(cli.BuildInfo{Version: version, Commit: commit, Date: date}); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+	err := cli.ExecuteContext(ctx, cli.BuildInfo{Version: version, Commit: commit, Date: date})
+	stop()
+	if err != nil {
 		os.Exit(1)
 	}
 }

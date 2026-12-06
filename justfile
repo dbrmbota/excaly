@@ -49,7 +49,8 @@ dev file:
     trap 'kill 0' EXIT
     api_port="${EXCALY_DEV_API_PORT:-3001}"
     web_port="${EXCALY_DEV_WEB_PORT:-5173}"
-    go run ./cmd/excaly open "{{file}}" --port "$api_port" --no-open &
+    echo "Dev UI: http://127.0.0.1:${web_port}/?token=<token from API URL below>"
+    go run ./cmd/excaly open "{{file}}" --port "$api_port" --no-open --dev &
     EXCALY_API_TARGET="http://127.0.0.1:${api_port}" pnpm --dir web dev --host 127.0.0.1 --port "$web_port" &
     wait
 
