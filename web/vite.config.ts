@@ -4,6 +4,7 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import type { Plugin } from "vite";
 import { defineConfig } from "vitest/config";
+import { excalidrawFontsPlugin } from "./excalidrawFonts.js";
 import { createDevProxy } from "./proxy.js";
 
 function preserveGitkeep(): Plugin {
@@ -21,7 +22,10 @@ function preserveGitkeep(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), preserveGitkeep()],
+  plugins: [react(), tailwindcss(), preserveGitkeep(), excalidrawFontsPlugin()],
+  resolve: {
+    tsconfigPaths: true,
+  },
   build: {
     outDir: "dist",
     emptyOutDir: true,

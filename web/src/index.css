@@ -1,1 +1,14 @@
+@layer theme, base, excalidraw, components, utilities;
+
 @import "tailwindcss";
+@import "@excalidraw/excalidraw/index.css" layer(excalidraw);
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+  }
+}
