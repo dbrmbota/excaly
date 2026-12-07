@@ -39,5 +39,7 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"],
+    // Inline Excalidraw so Vite transforms its JSON imports, which Node ESM rejects.
+    server: { deps: { inline: [/@excalidraw/] } },
   },
 });
