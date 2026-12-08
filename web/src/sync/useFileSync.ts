@@ -5,14 +5,14 @@ import type {
   BinaryFiles,
   ExcalidrawImperativeAPI,
 } from "@excalidraw/excalidraw/types";
-import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import type { SyncApiClient } from "@/sync/api";
 import { createSyncApiClient } from "@/sync/api";
-import type { SyncSnapshot } from "@/sync/controller";
+import type { SyncSnapshotStore } from "@/sync/controller";
 import { SyncController } from "@/sync/controller";
 
 export interface FileSync {
-  readonly snapshot: SyncSnapshot;
+  readonly store: SyncSnapshotStore;
   readonly loadInitialData: () => Promise<RestoredDataState | null>;
   readonly handleChange: (
     elements: readonly OrderedExcalidrawElement[],
@@ -29,14 +29,15 @@ export function useFileSync(api?: SyncApiClient): FileSync {
   }
   const controller = controllerRef.current;
 
-  const subscribe = useCallback(
-    (listener: () => void) => controller.subscribe(listener),
+  useEffect(() => () => controller.deactivate(), [controller]);
+
+  const store = useMemo<SyncSnapshotStore>(
+    () => ({
+      subscribe: (listener) => controller.subscribe(listener),
+      getSnapshot: () => controller.getSnapshot(),
+    }),
     [controller],
   );
-  const getSnapshot = useCallback(() => controller.getSnapshot(), [controller]);
-  const snapshot = useSyncExternalStore(subscribe, getSnapshot);
-
-  useEffect(() => () => controller.deactivate(), [controller]);
 
   const loadInitialData = useCallback(
     () => controller.loadInitialData(),
@@ -56,5 +57,5 @@ export function useFileSync(api?: SyncApiClient): FileSync {
     [controller],
   );
 
-  return { snapshot, loadInitialData, handleChange, attachAPI };
+  return { store, loadInitialData, handleChange, attachAPI };
 }

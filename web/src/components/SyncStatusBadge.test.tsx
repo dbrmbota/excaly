@@ -1,0 +1,184 @@
+import { act, render, screen } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import {
+  deriveSyncBadgeState,
+  SyncStatusBadge,
+} from "@/components/SyncStatusBadge";
+import type { ChromeTone } from "@/components/ui/tone";
+import type { SyncSnapshot, SyncSnapshotStore } from "@/sync/controller";
+
+function snapshot(patch: Partial<SyncSnapshot>): SyncSnapshot {
+  return {
+    phase: "ready",
+    connectionStatus: "connected",
+    saveStatus: "idle",
+    revision: 1,
+    diskError: null,
+    lastError: null,
+    ...patch,
+  };
+}
+
+type BadgeCase = {
+  readonly description: string;
+  readonly snapshot: SyncSnapshot;
+  readonly key: string;
+  readonly label: string;
+  readonly tone: ChromeTone;
+  readonly pulse: boolean;
+};
+
+describe("deriveSyncBadgeState", () => {
+  it.each<BadgeCase>([
+    {
+      description: "disconnected wins over save errors",
+      snapshot: snapshot({
+        connectionStatus: "disconnected",
+        saveStatus: "error",
+      }),
+      key: "disconnected",
+      label: "Disconnected",
+      tone: "danger",
+      pulse: false,
+    },
+    {
+      description: "reconnecting wins over save errors",
+      snapshot: snapshot({
+        connectionStatus: "reconnecting",
+        saveStatus: "error",
+      }),
+      key: "reconnecting",
+      label: "Reconnecting",
+      tone: "warning",
+      pulse: true,
+    },
+    {
+      description: "a save error wins over a sync error",
+      snapshot: snapshot({ saveStatus: "error", phase: "error" }),
+      key: "save-error",
+      label: "Save failed",
+      tone: "danger",
+      pulse: false,
+    },
+    {
+      description: "a sync error",
+      snapshot: snapshot({ phase: "error" }),
+      key: "sync-error",
+      label: "Sync error",
+      tone: "danger",
+      pulse: false,
+    },
+    {
+      description: "an invalid disk pauses over pending saves",
+      snapshot: snapshot({ phase: "invalid", saveStatus: "pending" }),
+      key: "paused",
+      label: "Sync paused",
+      tone: "warning",
+      pulse: false,
+    },
+    {
+      description: "a conflict pauses",
+      snapshot: snapshot({ phase: "conflict" }),
+      key: "paused",
+      label: "Sync paused",
+      tone: "warning",
+      pulse: false,
+    },
+    {
+      description: "a pending edit is saving",
+      snapshot: snapshot({ saveStatus: "pending" }),
+      key: "saving",
+      label: "Saving",
+      tone: "info",
+      pulse: true,
+    },
+    {
+      description: "an in-flight PUT is saving",
+      snapshot: snapshot({ saveStatus: "saving" }),
+      key: "saving",
+      label: "Saving",
+      tone: "info",
+      pulse: true,
+    },
+    {
+      description: "a clean save is saved",
+      snapshot: snapshot({ saveStatus: "saved" }),
+      key: "saved",
+      label: "Saved",
+      tone: "success",
+      pulse: false,
+    },
+    {
+      description: "a connecting stream",
+      snapshot: snapshot({ connectionStatus: "connecting" }),
+      key: "connecting",
+      label: "Connecting",
+      tone: "neutral",
+      pulse: true,
+    },
+    {
+      description: "a loading scene",
+      snapshot: snapshot({ phase: "loading" }),
+      key: "connecting",
+      label: "Connecting",
+      tone: "neutral",
+      pulse: true,
+    },
+    {
+      description: "an idle connected stream",
+      snapshot: snapshot({}),
+      key: "connected",
+      label: "Connected",
+      tone: "success",
+      pulse: false,
+    },
+  ])("$description", ({ snapshot: state, key, label, tone, pulse }) => {
+    expect(deriveSyncBadgeState(state)).toEqual({ key, label, tone, pulse });
+  });
+});
+
+describe("SyncStatusBadge", () => {
+  it("re-renders when the store snapshot changes", () => {
+    let current = snapshot({});
+    const listeners = new Set<() => void>();
+    const store: SyncSnapshotStore = {
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      getSnapshot: () => current,
+    };
+
+    render(<SyncStatusBadge store={store} />);
+    expect(screen.getByTestId("sync-status-badge")).toHaveTextContent(
+      "Connected",
+    );
+
+    act(() => {
+      current = snapshot({ saveStatus: "saving" });
+      for (const listener of listeners) {
+        listener();
+      }
+    });
+
+    expect(screen.getByTestId("sync-status-badge")).toHaveTextContent("Saving");
+  });
+
+  it("renders a polite status pill with the derived state", () => {
+    const state = snapshot({ connectionStatus: "reconnecting" });
+    const store: SyncSnapshotStore = {
+      subscribe: () => () => {},
+      getSnapshot: () => state,
+    };
+
+    render(<SyncStatusBadge store={store} />);
+
+    const badge = screen.getByTestId("sync-status-badge");
+    expect(badge).toHaveAttribute("role", "status");
+    expect(badge).toHaveAttribute("aria-live", "polite");
+    expect(badge).toHaveAttribute("data-status", "reconnecting");
+    expect(badge).toHaveTextContent("Reconnecting");
+  });
+});

@@ -6,18 +6,31 @@ import type {
 } from "@excalidraw/excalidraw/element/types";
 import type {
   AppState,
+  BinaryFileData,
   BinaryFiles,
   DataURL,
+  ExcalidrawImperativeAPI,
   ExcalidrawProps,
 } from "@excalidraw/excalidraw/types";
-import { act, render, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode } from "react";
 import type { Mock } from "vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ExcalidrawEditor } from "@/components/ExcalidrawEditor";
+import { DEFAULT_SAVED_SETTLE_MS } from "@/sync/controller";
+import { FakeEventSource } from "@/test/fakeEventSource";
+
+type FakeExcalidrawAPI = {
+  readonly updateScene: Mock;
+  readonly addFiles: Mock;
+  readonly getFiles: Mock;
+  readonly getSceneElements: () => readonly OrderedExcalidrawElement[];
+};
 
 const captured = vi.hoisted(() => ({
   props: null as ExcalidrawProps | null,
+  api: null as FakeExcalidrawAPI | null,
+  renders: 0,
 }));
 
 vi.mock("@excalidraw/excalidraw", async (importOriginal) => {
@@ -28,12 +41,53 @@ vi.mock("@excalidraw/excalidraw", async (importOriginal) => {
     ...actual,
     Excalidraw: (props: ExcalidrawProps) => {
       captured.props = props;
-      return React.createElement("canvas", {
-        "data-testid": "excalidraw-canvas",
-      });
+      captured.renders += 1;
+      const apiRef = React.useRef<FakeExcalidrawAPI | null>(null);
+      if (apiRef.current === null) {
+        apiRef.current = createFakeExcalidrawAPI();
+      }
+      captured.api = apiRef.current;
+      React.useEffect(() => {
+        props.excalidrawAPI?.(
+          apiRef.current as unknown as ExcalidrawImperativeAPI,
+        );
+      }, [props.excalidrawAPI]);
+      return React.createElement(
+        "div",
+        { "data-testid": "excalidraw-canvas" },
+        props.renderTopRightUI?.(false, {} as never),
+      );
     },
   };
 });
+
+function createFakeExcalidrawAPI(): FakeExcalidrawAPI {
+  let elements: readonly OrderedExcalidrawElement[] = [];
+  let appState: Partial<AppState> = {};
+  let files: BinaryFiles = {};
+  return {
+    updateScene: vi.fn(
+      (update: {
+        elements?: readonly OrderedExcalidrawElement[];
+        appState?: Partial<AppState>;
+      }) => {
+        elements = update.elements ?? elements;
+        appState = { ...appState, ...update.appState };
+        // Excalidraw reports scene updates through an async onChange.
+        setTimeout(() => {
+          captured.props?.onChange?.(elements, appState as AppState, files);
+        }, 0);
+      },
+    ),
+    addFiles: vi.fn((next: BinaryFileData[]) => {
+      for (const file of next) {
+        files = { ...files, [file.id]: file };
+      }
+    }),
+    getFiles: vi.fn(() => files),
+    getSceneElements: () => elements,
+  };
+}
 
 type PutBody = {
   baseRevision: number;
@@ -48,6 +102,14 @@ type PutBody = {
 const rawScene = {
   elements: [
     { id: "r1", type: "rectangle", x: 0, y: 0, width: 100, height: 50 },
+  ],
+  appState: { viewBackgroundColor: "#ffffff" },
+  files: {},
+};
+
+const remoteScene = {
+  elements: [
+    { id: "r1", type: "rectangle", x: 90, y: 0, width: 100, height: 50 },
   ],
   appState: { viewBackgroundColor: "#ffffff" },
   files: {},
@@ -80,8 +142,15 @@ function putBodies(fetchMock: Mock<typeof fetch>): PutBody[] {
     .map(([, init]) => JSON.parse(String(init?.body)) as PutBody);
 }
 
+function getCalls(fetchMock: Mock<typeof fetch>): number {
+  return fetchMock.mock.calls.filter(([, init]) => init?.method !== "PUT")
+    .length;
+}
+
 function mountEditor(strict = false) {
   const fetchMock = stubFetch();
+  FakeEventSource.reset();
+  vi.stubGlobal("EventSource", FakeEventSource);
   const view = render(
     strict ? (
       <StrictMode>
@@ -108,6 +177,33 @@ async function loadInitialData(): Promise<RestoredDataState> {
   return scene;
 }
 
+function excalidrawApi(): FakeExcalidrawAPI {
+  if (!captured.api) {
+    throw new Error("Excalidraw excalidrawAPI was not provided");
+  }
+  return captured.api;
+}
+
+function source(): FakeEventSource {
+  const current = FakeEventSource.instances.at(-1);
+  if (!current) {
+    throw new Error("expected an SSE source");
+  }
+  return current;
+}
+
+function emitSse(content: Record<string, unknown>, revision: number): void {
+  act(() => source().emitScene({ status: "ok", revision, content }));
+}
+
+function emitSseOpen(): void {
+  act(() => source().emitOpen());
+}
+
+function emitSseError(closed: boolean): void {
+  act(() => source().emitError(closed));
+}
+
 function emitChange(
   elements: readonly OrderedExcalidrawElement[],
   appState: AppState,
@@ -122,10 +218,17 @@ function wait(ms: number): Promise<void> {
   return act(() => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 }
 
+function badge(): HTMLElement {
+  return screen.getByTestId("sync-status-badge");
+}
+
 describe("ExcalidrawEditor sync wiring", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.useRealTimers();
     captured.props = null;
+    captured.api = null;
+    captured.renders = 0;
   });
 
   it("makes no PUT for mount, initial onChange, or scroll, zoom, and selection", async () => {
@@ -231,6 +334,93 @@ describe("ExcalidrawEditor sync wiring", () => {
     await wait(80);
 
     expect(putBodies(fetchMock)).toHaveLength(0);
+  });
+
+  it("applies a live SSE scene to the canvas with no write-back PUTs", async () => {
+    const { fetchMock } = mountEditor();
+    await loadInitialData();
+    const rendersBefore = captured.renders;
+
+    emitSse(remoteScene, 2);
+    await wait(80);
+
+    expect(excalidrawApi().updateScene).toHaveBeenCalledTimes(1);
+    expect(excalidrawApi().getSceneElements()[0].x).toBe(90);
+    expect(putBodies(fetchMock)).toHaveLength(0);
+    expect(captured.renders).toBe(rendersBefore);
+  });
+
+  it("shows Reconnecting and resyncs on reconnect", async () => {
+    const { fetchMock } = mountEditor();
+    await loadInitialData();
+    emitSseOpen();
+    await wait(0);
+    expect(badge()).toHaveAttribute("data-status", "connected");
+
+    emitSseError(false);
+    expect(badge()).toHaveAttribute("data-status", "reconnecting");
+
+    const before = getCalls(fetchMock);
+    emitSseOpen();
+    expect(badge()).toHaveAttribute("data-status", "connected");
+    expect(getCalls(fetchMock)).toBe(before + 1);
+  });
+
+  it("shows Saving, Saved, then Connected for a local edit without re-rendering Excalidraw", async () => {
+    vi.useFakeTimers();
+    const { fetchMock } = mountEditor();
+    const scene = await loadInitialData();
+    const appState = scene.appState as AppState;
+    emitSseOpen();
+    const rendersBefore = captured.renders;
+
+    emitChange(scene.elements, appState, scene.files);
+    emitChange(
+      scene.elements.map((el) =>
+        el.id === "r1"
+          ? {
+              ...el,
+              x: 40,
+              version: el.version + 1,
+              versionNonce: el.versionNonce + 1,
+            }
+          : el,
+      ) as OrderedExcalidrawElement[],
+      appState,
+      scene.files,
+    );
+    expect(badge()).toHaveAttribute("data-status", "saving");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(badge()).toHaveAttribute("data-status", "saved");
+    expect(putBodies(fetchMock)).toHaveLength(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DEFAULT_SAVED_SETTLE_MS);
+    });
+    expect(badge()).toHaveAttribute("data-status", "connected");
+    expect(captured.renders).toBe(rendersBefore);
+  });
+
+  it("keeps one live SSE stream across a StrictMode remount and closes it on unmount", async () => {
+    const { unmount } = mountEditor(true);
+    await loadInitialData();
+    await loadInitialData();
+
+    expect(FakeEventSource.instances.length).toBeGreaterThanOrEqual(2);
+    const live = FakeEventSource.instances.filter(
+      (candidate) => candidate.readyState !== 2,
+    );
+    expect(live).toHaveLength(1);
+
+    unmount();
+    expect(
+      FakeEventSource.instances.every(
+        (candidate) => candidate.readyState === 2,
+      ),
+    ).toBe(true);
   });
 });
 

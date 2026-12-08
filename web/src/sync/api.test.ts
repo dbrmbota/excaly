@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import type { InvalidFileState, OkFileState } from "@/sync/api";
 import { createSyncApiClient } from "@/sync/api";
+import { createEventSourceFactory } from "@/test/fakeEventSource";
 
 const scene = { elements: [], appState: {} };
 
@@ -227,5 +229,93 @@ describe("createSyncApiClient.putFile", () => {
       .putFile(request, controller.signal)
       .catch((caught: unknown) => caught);
     expect((error as Error).name).toBe("AbortError");
+  });
+});
+
+describe("createSyncApiClient.subscribeEvents", () => {
+  function subscribe() {
+    const { sources, factory } = createEventSourceFactory();
+    const handlers = {
+      onOpen: vi.fn<() => void>(),
+      onScene: vi.fn<(state: OkFileState) => void>(),
+      onInvalid: vi.fn<(state: InvalidFileState) => void>(),
+      onError: vi.fn<(event: { closed: boolean }) => void>(),
+    };
+    const subscription = createSyncApiClient(
+      undefined,
+      factory,
+    ).subscribeEvents(handlers);
+    return { sources, handlers, subscription };
+  }
+
+  it("connects to /api/events", () => {
+    const { sources } = subscribe();
+    expect(sources).toHaveLength(1);
+    expect(sources[0].url).toBe("/api/events");
+  });
+
+  it("dispatches open, scene, and invalid events", () => {
+    const { sources, handlers } = subscribe();
+    const [source] = sources;
+
+    source.emitOpen();
+    source.emitScene({ status: "ok", revision: 3, content: scene });
+    source.emitInvalid({ status: "invalid", revision: 4, error: "bad json" });
+
+    expect(handlers.onOpen).toHaveBeenCalledTimes(1);
+    expect(handlers.onScene).toHaveBeenCalledWith({
+      status: "ok",
+      revision: 3,
+      content: scene,
+    });
+    expect(handlers.onInvalid).toHaveBeenCalledWith({
+      status: "invalid",
+      revision: 4,
+      error: "bad json",
+    });
+  });
+
+  it("ignores malformed JSON and mismatched status payloads", () => {
+    const { sources, handlers } = subscribe();
+    const [source] = sources;
+
+    source.emitRawScene("not json");
+    source.emitScene({ status: "invalid", revision: 1, error: "x" });
+    source.emitInvalid({ status: "ok", revision: 1, content: scene });
+
+    expect(handlers.onScene).not.toHaveBeenCalled();
+    expect(handlers.onInvalid).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [false, false],
+    [true, true],
+  ])(
+    "maps readyState to closed=%s for a stream that is %s",
+    (closed, expected) => {
+      const { sources, handlers } = subscribe();
+      sources[0].emitError(closed);
+      expect(handlers.onError).toHaveBeenCalledWith({ closed: expected });
+    },
+  );
+
+  it("close() removes listeners, suppresses late events, and is idempotent", () => {
+    const { sources, handlers, subscription } = subscribe();
+    const [source] = sources;
+    expect(source.listenerCount("scene")).toBe(1);
+
+    subscription.close();
+
+    expect(source.readyState).toBe(2);
+    expect(source.listenerCount("scene")).toBe(0);
+    expect(source.listenerCount("open")).toBe(0);
+    expect(source.listenerCount("invalid")).toBe(0);
+    expect(source.listenerCount("error")).toBe(0);
+
+    source.emitOpen();
+    source.emitScene({ status: "ok", revision: 2, content: scene });
+    expect(handlers.onOpen).not.toHaveBeenCalled();
+    expect(handlers.onScene).not.toHaveBeenCalled();
+    expect(() => subscription.close()).not.toThrow();
   });
 });

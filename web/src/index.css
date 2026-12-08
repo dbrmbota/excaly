@@ -3,6 +3,19 @@
 @import "tailwindcss";
 @import "@excalidraw/excalidraw/index.css" layer(excalidraw);
 
+/* Inline so utilities resolve --excaly-* inside the .excalidraw subtree, where
+   Excalidraw swaps island variables for the dark theme. */
+@theme inline {
+  --color-chrome-bg: var(--excaly-chrome-bg);
+  --color-chrome-border: var(--excaly-chrome-border);
+  --color-chrome-fg: var(--excaly-chrome-fg);
+  --color-tone-neutral: var(--excaly-tone-neutral);
+  --color-tone-info: var(--excaly-tone-info);
+  --color-tone-success: var(--excaly-tone-success);
+  --color-tone-warning: var(--excaly-tone-warning);
+  --color-tone-danger: var(--excaly-tone-danger);
+}
+
 @layer base {
   html,
   body,
@@ -10,5 +23,27 @@
     height: 100%;
     width: 100%;
     overflow: hidden;
+  }
+
+  .excalidraw {
+    --excaly-chrome-bg: var(--island-bg-color, #ffffff);
+    --excaly-chrome-border: var(--default-border-color, #e9ecef);
+    --excaly-chrome-fg: var(--text-primary-color, #1b1b1f);
+    --excaly-tone-neutral: var(--color-gray-60, #868e96);
+    --excaly-tone-info: #1971c2;
+    --excaly-tone-success: #2f9e44;
+    --excaly-tone-warning: #e8590c;
+    --excaly-tone-danger: #c92a2a;
+  }
+
+  .excalidraw.theme--dark {
+    --excaly-chrome-bg: var(--island-bg-color, #232329);
+    --excaly-chrome-border: var(--default-border-color, #3a3a44);
+    --excaly-chrome-fg: var(--text-primary-color, #e3e3e8);
+    --excaly-tone-neutral: var(--color-gray-60, #adb5bd);
+    --excaly-tone-info: #74c0fc;
+    --excaly-tone-success: #69db7c;
+    --excaly-tone-warning: #ffd43b;
+    --excaly-tone-danger: #ffa8a8;
   }
 }
