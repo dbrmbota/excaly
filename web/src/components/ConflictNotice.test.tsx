@@ -69,9 +69,7 @@ describe("ConflictNotice", () => {
     expect(notice).toHaveAttribute("aria-live", "polite");
     expect(notice).toHaveAttribute("aria-atomic", "true");
     expect(notice).toHaveAttribute("data-revision", "4");
-    expect(notice).toHaveTextContent(
-      "File changed on disk — reloaded latest version",
-    );
+    expect(notice).toHaveTextContent("File reloaded from disk");
 
     expect(notice).toHaveAttribute("data-state", "open");
 
