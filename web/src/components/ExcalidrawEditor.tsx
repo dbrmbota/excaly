@@ -1,13 +1,20 @@
 import { Excalidraw } from "@excalidraw/excalidraw";
 import type { ReactElement } from "react";
 import { useCallback } from "react";
+import { ConflictNotice } from "@/components/ConflictNotice";
 import { SyncStatusBadge } from "@/components/SyncStatusBadge";
 import { configureExcalidrawAssetPath } from "@/excalidrawAssets";
 import { useFileSync } from "@/sync/useFileSync";
 
 export function ExcalidrawEditor(): ReactElement {
   configureExcalidrawAssetPath();
-  const { loadInitialData, handleChange, attachAPI, store } = useFileSync();
+  const {
+    loadInitialData,
+    handleChange,
+    attachAPI,
+    dismissConflictNotice,
+    store,
+  } = useFileSync();
   const renderTopRightUI = useCallback(
     () => <SyncStatusBadge store={store} />,
     [store],
@@ -22,7 +29,9 @@ export function ExcalidrawEditor(): ReactElement {
         onChange={handleChange}
         excalidrawAPI={attachAPI}
         renderTopRightUI={renderTopRightUI}
-      />
+      >
+        <ConflictNotice store={store} onDismiss={dismissConflictNotice} />
+      </Excalidraw>
     </div>
   );
 }

@@ -25,13 +25,19 @@ import {
 
 export const DEFAULT_SAVE_DEBOUNCE_MS = 300;
 export const DEFAULT_SAVED_SETTLE_MS = 2000;
-export type SyncPhase = "loading" | "ready" | "invalid" | "conflict" | "error";
+export const DEFAULT_CONFLICT_NOTICE_MS = 5000;
+export type SyncPhase = "loading" | "ready" | "invalid" | "error";
 export type SaveStatus = "idle" | "pending" | "saving" | "saved" | "error";
 export type ConnectionStatus =
   | "connecting"
   | "connected"
   | "reconnecting"
   | "disconnected";
+
+export interface ConflictNoticeState {
+  readonly id: number;
+  readonly revision: number;
+}
 
 export interface SyncSnapshot {
   readonly phase: SyncPhase;
@@ -40,6 +46,7 @@ export interface SyncSnapshot {
   readonly revision: number | null;
   readonly diskError: string | null;
   readonly lastError: string | null;
+  readonly conflictNotice: ConflictNoticeState | null;
 }
 
 export interface SyncSnapshotStore {
@@ -59,6 +66,8 @@ export class SyncController implements SyncSnapshotStore {
   private abortController: AbortController | null = null;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private savedSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  private conflictNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+  private nextConflictNoticeId = 0;
   private eventSubscription: SyncEventSubscription | null = null;
   private excalidrawAPI: ExcalidrawImperativeAPI | null = null;
   private baseline: SceneBaseline | null = null;
@@ -66,7 +75,10 @@ export class SyncController implements SyncSnapshotStore {
   private debounceMs = DEFAULT_SAVE_DEBOUNCE_MS;
   private inFlightPut = false;
   private latestScene: SceneInput | null = null;
-  private bufferedRemote: OkFileState | null = null;
+  private bufferedRemote: {
+    readonly state: OkFileState;
+    readonly conflict: boolean;
+  } | null = null;
   private applyingRemote = false;
   private resyncInFlight = false;
   private resyncQueued = false;
@@ -77,6 +89,7 @@ export class SyncController implements SyncSnapshotStore {
     revision: null,
     diskError: null,
     lastError: null,
+    conflictNotice: null,
   };
   private readonly listeners = new Set<() => void>();
 
@@ -103,6 +116,7 @@ export class SyncController implements SyncSnapshotStore {
     this.abortController = abortController;
     this.clearSaveTimer();
     this.clearSavedSettleTimer();
+    this.clearConflictNoticeTimer();
     this.inFlightPut = false;
     this.latestScene = null;
     this.baseline = null;
@@ -117,6 +131,7 @@ export class SyncController implements SyncSnapshotStore {
       revision: null,
       diskError: null,
       lastError: null,
+      conflictNotice: null,
     });
     this.openEvents(generation);
 
@@ -135,7 +150,7 @@ export class SyncController implements SyncSnapshotStore {
 
     const invalidRevision =
       this.snapshot.phase === "invalid" ? this.revision : null;
-    const buffered = this.bufferedRemote;
+    const buffered = this.bufferedRemote?.state ?? null;
     this.bufferedRemote = null;
     const resultRevision = "revision" in result ? result.revision : -1;
 
@@ -250,12 +265,18 @@ export class SyncController implements SyncSnapshotStore {
     this.flushBufferedRemote();
   }
 
+  dismissConflictNotice(): void {
+    this.clearConflictNoticeTimer();
+    this.setSnapshot({ conflictNotice: null });
+  }
+
   deactivate(): void {
     this.generation += 1;
     this.eventSubscription?.close();
     this.eventSubscription = null;
     this.clearSaveTimer();
     this.clearSavedSettleTimer();
+    this.clearConflictNoticeTimer();
     this.abortController?.abort();
     this.abortController = null;
     this.inFlightPut = false;
@@ -266,7 +287,7 @@ export class SyncController implements SyncSnapshotStore {
     this.bufferedRemote = null;
     this.resyncInFlight = false;
     this.resyncQueued = false;
-    this.setSnapshot({ saveStatus: "idle" });
+    this.setSnapshot({ saveStatus: "idle", conflictNotice: null });
   }
 
   private openEvents(generation: number): void {
@@ -338,11 +359,15 @@ export class SyncController implements SyncSnapshotStore {
   }
 
   private handleInvalidState(state: InvalidFileState): void {
-    if (this.snapshot.phase !== "ready" && this.snapshot.phase !== "loading") {
+    if (
+      this.snapshot.phase !== "ready" &&
+      this.snapshot.phase !== "loading" &&
+      this.snapshot.phase !== "invalid"
+    ) {
       return;
     }
     if (
-      this.snapshot.phase === "ready" &&
+      this.snapshot.phase !== "loading" &&
       this.revision !== null &&
       state.revision <= this.revision
     ) {
@@ -351,7 +376,8 @@ export class SyncController implements SyncSnapshotStore {
     this.revision = state.revision;
     this.clearSaveTimer();
     this.clearSavedSettleTimer();
-    if (this.snapshot.phase === "ready") {
+    this.clearConflictNoticeTimer();
+    if (this.snapshot.phase !== "loading") {
       this.bufferedRemote = null;
     }
     this.setSnapshot({
@@ -359,6 +385,8 @@ export class SyncController implements SyncSnapshotStore {
       revision: state.revision,
       diskError: state.error,
       saveStatus: "idle",
+      lastError: null,
+      conflictNotice: null,
     });
   }
 
@@ -366,19 +394,32 @@ export class SyncController implements SyncSnapshotStore {
     this.bufferedRemote = null;
   }
 
-  private bufferRemoteState(state: OkFileState): void {
-    if (
-      this.bufferedRemote === null ||
-      state.revision > this.bufferedRemote.revision
+  private bufferRemoteState(state: OkFileState, conflict = false): void {
+    if (this.bufferedRemote === null) {
+      this.bufferedRemote = { state, conflict };
+      return;
+    }
+    if (state.revision > this.bufferedRemote.state.revision) {
+      this.bufferedRemote = {
+        state,
+        conflict: this.bufferedRemote.conflict || conflict,
+      };
+    } else if (
+      state.revision === this.bufferedRemote.state.revision &&
+      conflict &&
+      !this.bufferedRemote.conflict
     ) {
-      this.bufferedRemote = state;
+      this.bufferedRemote = {
+        state: this.bufferedRemote.state,
+        conflict: true,
+      };
     }
   }
 
-  private applyRemoteScene(state: OkFileState): void {
+  private applyRemoteScene(state: OkFileState): boolean {
     const api = this.excalidrawAPI;
     if (api === null) {
-      return;
+      return false;
     }
     const restored = restoreScene(state.content);
     if (!restored.ok) {
@@ -387,7 +428,7 @@ export class SyncController implements SyncSnapshotStore {
         revision: state.revision,
         error: restored.error,
       });
-      return;
+      return false;
     }
     this.clearSaveTimer();
     this.clearSavedSettleTimer();
@@ -426,19 +467,64 @@ export class SyncController implements SyncSnapshotStore {
       lastError: null,
       saveStatus: "idle",
     });
+    return true;
   }
 
-  private applyConflictState(state: FileStatePayload): void {
-    this.revision = state.revision;
+  private resolveConflict(state: FileStatePayload): void {
+    if (this.revision !== null && state.revision <= this.revision) {
+      return;
+    }
+    if (state.status === "invalid") {
+      this.handleInvalidState(state);
+      return;
+    }
+    if (this.snapshot.phase !== "ready") {
+      return;
+    }
     this.clearSaveTimer();
     this.clearSavedSettleTimer();
+    const buffered = this.bufferedRemote;
     this.bufferedRemote = null;
+    const target =
+      buffered !== null && buffered.state.revision > state.revision
+        ? buffered.state
+        : state;
+    if (this.excalidrawAPI === null) {
+      this.latestScene = null;
+      this.bufferRemoteState(target, true);
+      this.setSnapshot({ saveStatus: "idle", lastError: null });
+      return;
+    }
+    if (this.applyRemoteScene(target)) {
+      this.showConflictNotice(target.revision);
+    }
+  }
+
+  private showConflictNotice(revision: number): void {
+    this.clearConflictNoticeTimer();
+    this.nextConflictNoticeId += 1;
+    const noticeId = this.nextConflictNoticeId;
+    const generation = this.generation;
     this.setSnapshot({
-      phase: state.status === "ok" ? "conflict" : "invalid",
-      revision: state.revision,
-      diskError: state.status === "invalid" ? state.error : null,
-      saveStatus: "idle",
+      conflictNotice: { id: noticeId, revision },
     });
+    this.conflictNoticeTimer = setTimeout(() => {
+      this.conflictNoticeTimer = null;
+      if (
+        generation !== this.generation ||
+        this.snapshot.conflictNotice?.id !== noticeId
+      ) {
+        return;
+      }
+      this.setSnapshot({ conflictNotice: null });
+    }, DEFAULT_CONFLICT_NOTICE_MS);
+  }
+
+  private clearConflictNoticeTimer(): void {
+    if (this.conflictNoticeTimer !== null) {
+      clearTimeout(this.conflictNoticeTimer);
+      this.conflictNoticeTimer = null;
+    }
   }
 
   private flushBufferedRemote(): boolean {
@@ -448,12 +534,17 @@ export class SyncController implements SyncSnapshotStore {
     if (this.hasPendingEdit()) {
       return false;
     }
-    const buffered = this.bufferedRemote;
+    const { state, conflict } = this.bufferedRemote;
     this.bufferedRemote = null;
-    if (this.revision !== null && buffered.revision <= this.revision) {
+    if (this.revision !== null && state.revision <= this.revision) {
       return false;
     }
-    this.applyRemoteScene(buffered);
+    if (!this.applyRemoteScene(state)) {
+      return false;
+    }
+    if (conflict) {
+      this.showConflictNotice(state.revision);
+    }
     return true;
   }
 
@@ -488,7 +579,7 @@ export class SyncController implements SyncSnapshotStore {
           this.setSnapshot({ saveStatus: "pending" });
           this.scheduleSave();
         } else if (this.revision === null || result.revision > this.revision) {
-          this.applyConflictState({
+          this.resolveConflict({
             status: "ok",
             revision: result.revision,
             content: result.content,
@@ -633,7 +724,7 @@ export class SyncController implements SyncSnapshotStore {
     this.inFlightPut = false;
 
     if (result.kind === "conflict") {
-      this.applyConflictState(result.state);
+      this.resolveConflict(result.state);
       return;
     }
 

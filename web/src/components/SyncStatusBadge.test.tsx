@@ -15,6 +15,7 @@ function snapshot(patch: Partial<SyncSnapshot>): SyncSnapshot {
     revision: 1,
     diskError: null,
     lastError: null,
+    conflictNotice: null,
     ...patch,
   };
 }
@@ -71,14 +72,6 @@ describe("deriveSyncBadgeState", () => {
     {
       description: "an invalid disk pauses over pending saves",
       snapshot: snapshot({ phase: "invalid", saveStatus: "pending" }),
-      key: "paused",
-      label: "Sync paused",
-      tone: "warning",
-      pulse: false,
-    },
-    {
-      description: "a conflict pauses",
-      snapshot: snapshot({ phase: "conflict" }),
       key: "paused",
       label: "Sync paused",
       tone: "warning",

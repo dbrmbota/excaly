@@ -20,6 +20,7 @@ export interface FileSync {
     files: BinaryFiles,
   ) => void;
   readonly attachAPI: (api: ExcalidrawImperativeAPI) => void;
+  readonly dismissConflictNotice: () => void;
 }
 
 export function useFileSync(api?: SyncApiClient): FileSync {
@@ -56,6 +57,16 @@ export function useFileSync(api?: SyncApiClient): FileSync {
       controller.attachAPI(excalidrawAPI),
     [controller],
   );
+  const dismissConflictNotice = useCallback(
+    () => controller.dismissConflictNotice(),
+    [controller],
+  );
 
-  return { store, loadInitialData, handleChange, attachAPI };
+  return {
+    store,
+    loadInitialData,
+    handleChange,
+    attachAPI,
+    dismissConflictNotice,
+  };
 }

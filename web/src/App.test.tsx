@@ -19,6 +19,7 @@ vi.mock("@excalidraw/excalidraw", async () => {
         "div",
         { "data-testid": "excalidraw-canvas" },
         props.renderTopRightUI?.(false, {} as never),
+        props.children,
       );
     },
   };

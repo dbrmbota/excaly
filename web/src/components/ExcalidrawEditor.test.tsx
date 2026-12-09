@@ -12,12 +12,22 @@ import type {
   ExcalidrawImperativeAPI,
   ExcalidrawProps,
 } from "@excalidraw/excalidraw/types";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { StrictMode } from "react";
 import type { Mock } from "vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { CONFLICT_NOTICE_EXIT_MS } from "@/components/ConflictNotice";
 import { ExcalidrawEditor } from "@/components/ExcalidrawEditor";
-import { DEFAULT_SAVED_SETTLE_MS } from "@/sync/controller";
+import {
+  DEFAULT_CONFLICT_NOTICE_MS,
+  DEFAULT_SAVED_SETTLE_MS,
+} from "@/sync/controller";
 import { FakeEventSource } from "@/test/fakeEventSource";
 
 type FakeExcalidrawAPI = {
@@ -56,6 +66,7 @@ vi.mock("@excalidraw/excalidraw", async (importOriginal) => {
         "div",
         { "data-testid": "excalidraw-canvas" },
         props.renderTopRightUI?.(false, {} as never),
+        props.children,
       );
     },
   };
@@ -421,6 +432,238 @@ describe("ExcalidrawEditor sync wiring", () => {
         (candidate) => candidate.readyState === 2,
       ),
     ).toBe(true);
+  });
+
+  it("reloads the canvas on a 409 ok conflict, dismisses the notice, avoids Excalidraw re-renders, and saves next edit with baseRevision 2", async () => {
+    vi.useFakeTimers();
+    const { fetchMock } = mountEditor();
+    let putCount = 0;
+    fetchMock.mockImplementation(async (_input, init) => {
+      if (init?.method === "PUT") {
+        putCount += 1;
+        if (putCount === 1) {
+          return new Response(
+            JSON.stringify({
+              status: "ok",
+              revision: 2,
+              content: remoteScene,
+            }),
+            { status: 409 },
+          );
+        }
+        return new Response(JSON.stringify({ status: "ok", revision: 3 }), {
+          status: 200,
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          status: "ok",
+          revision: 1,
+          content: rawScene,
+          testDebounceMs: 20,
+        }),
+        { status: 200 },
+      );
+    });
+
+    const scene = await loadInitialData();
+    const appState = scene.appState as AppState;
+    emitSseOpen();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const rendersBefore = captured.renders;
+
+    emitChange(scene.elements, appState, scene.files);
+    emitChange(
+      scene.elements.map((el) =>
+        el.id === "r1"
+          ? {
+              ...el,
+              x: 40,
+              version: el.version + 1,
+              versionNonce: el.versionNonce + 1,
+            }
+          : el,
+      ) as OrderedExcalidrawElement[],
+      appState,
+      scene.files,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    expect(putBodies(fetchMock)).toHaveLength(1);
+    expect(excalidrawApi().updateScene).toHaveBeenCalledTimes(1);
+    expect(excalidrawApi().getSceneElements()[0].x).toBe(90);
+    expect(badge()).toHaveAttribute("data-status", "connected");
+    const notice = screen.getByTestId("conflict-notice");
+    expect(notice).toHaveAttribute("data-revision", "2");
+    expect(captured.renders).toBe(rendersBefore);
+
+    fireEvent.click(screen.getByTestId("conflict-notice-dismiss"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CONFLICT_NOTICE_EXIT_MS);
+    });
+    expect(screen.queryByTestId("conflict-notice")).not.toBeInTheDocument();
+    expect(captured.renders).toBe(rendersBefore);
+
+    const reloadedElements = excalidrawApi().getSceneElements();
+    emitChange(
+      reloadedElements.map((el) =>
+        el.id === "r1"
+          ? {
+              ...el,
+              x: 120,
+              version: el.version + 1,
+              versionNonce: el.versionNonce + 1,
+            }
+          : el,
+      ) as OrderedExcalidrawElement[],
+      appState,
+      scene.files,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+
+    expect(putBodies(fetchMock)).toHaveLength(2);
+    expect(putBodies(fetchMock)[1].baseRevision).toBe(2);
+    expect(captured.renders).toBe(rendersBefore);
+  });
+
+  it("auto-hides the conflict notice after DEFAULT_CONFLICT_NOTICE_MS", async () => {
+    vi.useFakeTimers();
+    const { fetchMock } = mountEditor();
+    fetchMock.mockImplementation(async (_input, init) => {
+      if (init?.method === "PUT") {
+        return new Response(
+          JSON.stringify({
+            status: "ok",
+            revision: 2,
+            content: remoteScene,
+          }),
+          { status: 409 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          status: "ok",
+          revision: 1,
+          content: rawScene,
+          testDebounceMs: 20,
+        }),
+        { status: 200 },
+      );
+    });
+
+    const scene = await loadInitialData();
+    const appState = scene.appState as AppState;
+    emitSseOpen();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const rendersBefore = captured.renders;
+
+    emitChange(scene.elements, appState, scene.files);
+    emitChange(
+      scene.elements.map((el) =>
+        el.id === "r1"
+          ? {
+              ...el,
+              x: 40,
+              version: el.version + 1,
+              versionNonce: el.versionNonce + 1,
+            }
+          : el,
+      ) as OrderedExcalidrawElement[],
+      appState,
+      scene.files,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(screen.getByTestId("conflict-notice")).toHaveAttribute(
+      "data-revision",
+      "2",
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DEFAULT_CONFLICT_NOTICE_MS - 1);
+    });
+    expect(screen.getByTestId("conflict-notice")).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1 + CONFLICT_NOTICE_EXIT_MS);
+    });
+    expect(screen.queryByTestId("conflict-notice")).not.toBeInTheDocument();
+    expect(captured.renders).toBe(rendersBefore);
+  });
+
+  it("preserves the canvas and pauses sync without a conflict notice on a 409 invalid conflict", async () => {
+    vi.useFakeTimers();
+    const { fetchMock } = mountEditor();
+    fetchMock.mockImplementation(async (_input, init) => {
+      if (init?.method === "PUT") {
+        return new Response(
+          JSON.stringify({
+            status: "invalid",
+            revision: 2,
+            error: "bad json on disk",
+          }),
+          { status: 409 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          status: "ok",
+          revision: 1,
+          content: rawScene,
+          testDebounceMs: 20,
+        }),
+        { status: 200 },
+      );
+    });
+
+    const scene = await loadInitialData();
+    const appState = scene.appState as AppState;
+    emitSseOpen();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    emitChange(scene.elements, appState, scene.files);
+    emitChange(
+      scene.elements.map((el) =>
+        el.id === "r1"
+          ? {
+              ...el,
+              x: 40,
+              version: el.version + 1,
+              versionNonce: el.versionNonce + 1,
+            }
+          : el,
+      ) as OrderedExcalidrawElement[],
+      appState,
+      scene.files,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    expect(excalidrawApi().updateScene).not.toHaveBeenCalled();
+    expect(badge()).toHaveAttribute("data-status", "paused");
+    expect(screen.queryByTestId("conflict-notice")).not.toBeInTheDocument();
+    expect(putBodies(fetchMock)).toHaveLength(1);
   });
 });
 

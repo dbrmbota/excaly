@@ -15,6 +15,7 @@ import type {
   SyncEventHandlers,
 } from "@/sync/api";
 import {
+  DEFAULT_CONFLICT_NOTICE_MS,
   DEFAULT_SAVE_DEBOUNCE_MS,
   DEFAULT_SAVED_SETTLE_MS,
   SyncController,
@@ -376,54 +377,6 @@ describe("SyncController", () => {
     },
   );
 
-  it.each([
-    [
-      "ok",
-      {
-        kind: "conflict",
-        state: { status: "ok", revision: 5, content: rawScene },
-      } satisfies PutFileResult,
-      "conflict",
-      null,
-    ],
-    [
-      "invalid",
-      {
-        kind: "conflict",
-        state: { status: "invalid", revision: 5, error: "bad scene" },
-      } satisfies PutFileResult,
-      "invalid",
-      "bad scene",
-    ],
-  ])(
-    "halts auto-save on a 409 with an %s server state",
-    async (_label, conflict, expectedPhase, expectedDiskError) => {
-      const api = fakeApi();
-      api.getFile.mockResolvedValue({
-        kind: "ok",
-        revision: 1,
-        content: rawScene,
-      });
-      api.putFile.mockResolvedValueOnce(conflict);
-      const controller = new SyncController(api);
-      const scene = await loadScene(controller);
-      emit(controller, scene);
-
-      emit(controller, moveRect(scene, 10));
-      await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS);
-      expect(api.putFile).toHaveBeenCalledTimes(1);
-      expect(controller.getSnapshot()).toMatchObject({
-        phase: expectedPhase,
-        revision: 5,
-        diskError: expectedDiskError,
-      });
-
-      emit(controller, moveRect(scene, 30));
-      await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS * 3);
-      expect(api.putFile).toHaveBeenCalledTimes(1);
-    },
-  );
-
   it("keeps the baseline after a non-409 PUT error, does not retry, and saves the next edit", async () => {
     const api = fakeApi();
     api.getFile.mockResolvedValue({
@@ -645,9 +598,12 @@ describe("SyncController live SSE", () => {
 
     expect(api.putFile).toHaveBeenCalledTimes(1);
     expect(api.putFile.mock.calls[0][0].baseRevision).toBe(1);
+    expect(excal.updateScene).toHaveBeenCalledTimes(1);
     expect(controller.getSnapshot()).toMatchObject({
-      phase: "conflict",
+      phase: "ready",
       revision: 2,
+      saveStatus: "idle",
+      conflictNotice: { id: 1, revision: 2 },
     });
   });
 
@@ -778,7 +734,7 @@ describe("SyncController live SSE", () => {
     expect(api.putFile.mock.calls[1][0].baseRevision).toBe(1);
   });
 
-  it("routes a newer reconnect revision to the conflict seam", async () => {
+  it("reloads newer disk state and shows conflict notice on reconnect catch-up GET after a failed PUT", async () => {
     const api = fakeApi();
     api.getFile
       .mockResolvedValueOnce({ kind: "ok", revision: 1, content: rawScene })
@@ -794,19 +750,29 @@ describe("SyncController live SSE", () => {
     });
     const controller = new SyncController(api);
     const scene = await loadScene(controller);
-    attachAPI(controller, fakeExcalidrawAPI());
+    const excal = fakeExcalidrawAPI();
+    excal.updateScene.mockImplementation((update) => {
+      setTimeout(() => emit(controller, sceneFromUpdate(update)), 0);
+    });
+    attachAPI(controller, excal);
     emit(controller, scene);
     emit(controller, moveRect(scene, 10));
     await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS);
+    expect(controller.getSnapshot().lastError).toBe("boom");
 
     emitError(api, false);
     emitOpen(api);
     await vi.advanceTimersByTimeAsync(0);
 
+    expect(excal.updateScene).toHaveBeenCalledTimes(1);
     expect(controller.getSnapshot()).toMatchObject({
-      phase: "conflict",
+      phase: "ready",
       revision: 2,
+      saveStatus: "idle",
+      lastError: null,
+      conflictNotice: { id: 1, revision: 2 },
     });
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS * 3);
     expect(api.putFile).toHaveBeenCalledTimes(1);
   });
 
@@ -927,6 +893,376 @@ describe("SyncController live SSE", () => {
     expect(controller.getSnapshot()).toMatchObject({
       phase: "ready",
       revision: 1,
+    });
+  });
+
+  it("reloads remote scene on 409 ok with addFiles and updateScene, emits zero echo PUTs, and saves subsequent edits", async () => {
+    const { api, controller, scene, excal } = await readyController();
+    excal.addFiles.mockImplementation(() => {
+      excal.getFiles.mockReturnValue(
+        remoteWithFile.files as unknown as BinaryFiles,
+      );
+    });
+    excal.updateScene.mockImplementation((update) => {
+      const reloaded: Scene = {
+        elements: update.elements,
+        appState: { ...(rawScene.appState as AppState), ...update.appState },
+        files: excal.getFiles(),
+      };
+      emit(controller, reloaded);
+      setTimeout(() => emit(controller, reloaded), 0);
+    });
+    api.putFile
+      .mockResolvedValueOnce({
+        kind: "conflict",
+        state: { status: "ok", revision: 2, content: remoteWithFile },
+      })
+      .mockResolvedValueOnce({ kind: "ok", revision: 3 });
+
+    emit(controller, moveRect(scene, 10));
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS);
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS * 3);
+
+    expect(api.putFile).toHaveBeenCalledTimes(1);
+    expect(excal.addFiles).toHaveBeenCalledTimes(1);
+    expect(excal.addFiles.mock.calls[0][0]).toEqual([
+      expect.objectContaining({ id: "f1" }),
+    ]);
+    expect(excal.updateScene).toHaveBeenCalledTimes(1);
+    const update = excal.updateScene.mock.calls[0][0];
+    expect(Object.keys(update.appState).sort()).toEqual([
+      "gridModeEnabled",
+      "gridSize",
+      "gridStep",
+      "viewBackgroundColor",
+    ]);
+    expect(update.captureUpdate).toBe(CaptureUpdateAction.NEVER);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 2,
+      saveStatus: "idle",
+      conflictNotice: { id: 1, revision: 2 },
+    });
+
+    const reloadedScene: Scene = {
+      elements: update.elements,
+      appState: { ...(rawScene.appState as AppState), ...update.appState },
+      files: excal.getFiles(),
+    };
+    emit(controller, setBackground(reloadedScene, "#123456"));
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS);
+
+    expect(api.putFile).toHaveBeenCalledTimes(2);
+    expect(api.putFile.mock.calls[1][0].baseRevision).toBe(2);
+    expect(controller.getSnapshot()).toMatchObject({
+      revision: 3,
+      saveStatus: "saved",
+    });
+  });
+
+  it("discards a second local edit made while PUT is in flight when PUT returns 409 ok", async () => {
+    const { api, controller, scene, excal } = await readyController();
+    let resolvePut: (result: PutFileResult) => void = () => {};
+    api.putFile.mockImplementationOnce(
+      () =>
+        new Promise<PutFileResult>((resolve) => {
+          resolvePut = resolve;
+        }),
+    );
+
+    const first = moveRect(scene, 10);
+    emit(controller, first);
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS);
+    expect(api.putFile).toHaveBeenCalledTimes(1);
+
+    emit(controller, moveRect(first, 25));
+    resolvePut({
+      kind: "conflict",
+      state: { status: "ok", revision: 2, content: sceneContent(80) },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS * 3);
+
+    expect(excal.updateScene).toHaveBeenCalledTimes(1);
+    expect(excal.updateScene.mock.calls[0][0].elements[0].x).toBe(80);
+    expect(api.putFile).toHaveBeenCalledTimes(1);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 2,
+      saveStatus: "idle",
+      conflictNotice: { id: 1, revision: 2 },
+    });
+  });
+
+  it("applies a newer SSE scene buffered during an in-flight PUT over an older 409 ok revision", async () => {
+    const { api, controller, scene, excal } = await readyController();
+    let resolvePut: (result: PutFileResult) => void = () => {};
+    api.putFile.mockImplementationOnce(
+      () =>
+        new Promise<PutFileResult>((resolve) => {
+          resolvePut = resolve;
+        }),
+    );
+
+    emit(controller, moveRect(scene, 10));
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS);
+
+    emitScene(api, { status: "ok", revision: 3, content: sceneContent(90) });
+    resolvePut({
+      kind: "conflict",
+      state: { status: "ok", revision: 2, content: sceneContent(50) },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(excal.updateScene).toHaveBeenCalledTimes(1);
+    expect(excal.updateScene.mock.calls[0][0].elements[0].x).toBe(90);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 3,
+      conflictNotice: { id: 1, revision: 3 },
+    });
+  });
+
+  it("ignores a duplicate SSE echo arriving after a 409 ok reload", async () => {
+    const { api, controller, scene, excal } = await readyController();
+    api.putFile.mockResolvedValueOnce({
+      kind: "conflict",
+      state: { status: "ok", revision: 2, content: sceneContent(50) },
+    });
+
+    emit(controller, moveRect(scene, 10));
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS);
+    expect(excal.updateScene).toHaveBeenCalledTimes(1);
+
+    emitScene(api, { status: "ok", revision: 2, content: sceneContent(50) });
+    expect(excal.updateScene).toHaveBeenCalledTimes(1);
+  });
+
+  it("halts auto-save, preserves canvas, and clears active conflict notice on 409 invalid", async () => {
+    const { api, controller, scene, excal } = await readyController();
+    api.putFile
+      .mockResolvedValueOnce({
+        kind: "conflict",
+        state: { status: "ok", revision: 2, content: sceneContent(50) },
+      })
+      .mockResolvedValueOnce({
+        kind: "conflict",
+        state: { status: "invalid", revision: 5, error: "bad scene" },
+      });
+
+    emit(controller, moveRect(scene, 10));
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS);
+    expect(controller.getSnapshot().conflictNotice).toEqual({
+      id: 1,
+      revision: 2,
+    });
+    const updateCallsBefore = excal.updateScene.mock.calls.length;
+
+    const reloaded = sceneFromUpdate(excal.updateScene.mock.calls[0][0]);
+    emit(controller, moveRect(reloaded, 20));
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS);
+
+    expect(excal.updateScene).toHaveBeenCalledTimes(updateCallsBefore);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "invalid",
+      revision: 5,
+      diskError: "bad scene",
+      saveStatus: "idle",
+      conflictNotice: null,
+    });
+
+    emit(controller, moveRect(reloaded, 30));
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS * 3);
+    expect(api.putFile).toHaveBeenCalledTimes(2);
+  });
+
+  it("delegates to handleInvalidState without showing notice when a 409 ok scene fails restoreScene", async () => {
+    const { api, controller, scene, excal } = await readyController();
+    api.putFile.mockResolvedValueOnce({
+      kind: "conflict",
+      state: { status: "ok", revision: 5, content: { elements: "bad" } },
+    });
+
+    emit(controller, moveRect(scene, 10));
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS);
+
+    expect(excal.updateScene).not.toHaveBeenCalled();
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "invalid",
+      revision: 5,
+      saveStatus: "idle",
+      conflictNotice: null,
+    });
+
+    emit(controller, moveRect(scene, 30));
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS * 3);
+    expect(api.putFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores a stale 409 ok arriving after a newer SSE invalid state", async () => {
+    const { api, controller, scene, excal } = await readyController();
+    let resolvePut: (result: PutFileResult) => void = () => {};
+    api.putFile.mockImplementationOnce(
+      () =>
+        new Promise<PutFileResult>((resolve) => {
+          resolvePut = resolve;
+        }),
+    );
+
+    emit(controller, moveRect(scene, 10));
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS);
+
+    emitInvalid(api, { status: "invalid", revision: 4, error: "bad disk" });
+    resolvePut({
+      kind: "conflict",
+      state: { status: "ok", revision: 3, content: sceneContent(50) },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(excal.updateScene).not.toHaveBeenCalled();
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "invalid",
+      revision: 4,
+      diskError: "bad disk",
+      conflictNotice: null,
+    });
+  });
+
+  it("manages conflictNotice auto-hide, dismiss, consecutive resets, edits, deactivate, and loadInitialData", async () => {
+    const { api, controller, scene, excal } = await readyController();
+    const currentScene = (): Scene => {
+      const lastCall = excal.updateScene.mock.calls.at(-1);
+      return lastCall ? sceneFromUpdate(lastCall[0]) : scene;
+    };
+    const triggerConflict = async (revision: number, x: number) => {
+      api.putFile.mockResolvedValueOnce({
+        kind: "conflict",
+        state: { status: "ok", revision, content: sceneContent(x) },
+      });
+      emit(controller, moveRect(currentScene(), x + 5));
+      await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS);
+    };
+
+    await triggerConflict(2, 20);
+    expect(controller.getSnapshot().conflictNotice).toEqual({
+      id: 1,
+      revision: 2,
+    });
+
+    await vi.advanceTimersByTimeAsync(DEFAULT_CONFLICT_NOTICE_MS - 1);
+    expect(controller.getSnapshot().conflictNotice).toEqual({
+      id: 1,
+      revision: 2,
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(controller.getSnapshot().conflictNotice).toBeNull();
+
+    await triggerConflict(3, 30);
+    expect(controller.getSnapshot().conflictNotice).toEqual({
+      id: 2,
+      revision: 3,
+    });
+    const rev3Scene = currentScene();
+    emit(controller, moveRect(rev3Scene, 31));
+    expect(controller.getSnapshot().conflictNotice).toEqual({
+      id: 2,
+      revision: 3,
+    });
+    emit(controller, rev3Scene);
+
+    await vi.advanceTimersByTimeAsync(3000);
+    await triggerConflict(4, 40);
+    expect(controller.getSnapshot().conflictNotice).toEqual({
+      id: 3,
+      revision: 4,
+    });
+
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(controller.getSnapshot().conflictNotice).toEqual({
+      id: 3,
+      revision: 4,
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(controller.getSnapshot().conflictNotice).toBeNull();
+
+    await triggerConflict(5, 50);
+    expect(controller.getSnapshot().conflictNotice).toEqual({
+      id: 4,
+      revision: 5,
+    });
+    controller.dismissConflictNotice();
+    expect(controller.getSnapshot().conflictNotice).toBeNull();
+
+    await triggerConflict(6, 60);
+    expect(controller.getSnapshot().conflictNotice).toEqual({
+      id: 5,
+      revision: 6,
+    });
+    controller.deactivate();
+    expect(controller.getSnapshot().conflictNotice).toBeNull();
+
+    api.getFile.mockResolvedValueOnce({
+      kind: "ok",
+      revision: 6,
+      content: sceneContent(60),
+    });
+    const reloaded = await loadScene(controller);
+    attachAPI(controller, excal);
+    emit(controller, reloaded);
+    api.putFile.mockResolvedValueOnce({
+      kind: "conflict",
+      state: { status: "ok", revision: 7, content: sceneContent(70) },
+    });
+    emit(controller, moveRect(reloaded, 75));
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS);
+    expect(controller.getSnapshot().conflictNotice).toEqual({
+      id: 6,
+      revision: 7,
+    });
+
+    api.getFile.mockResolvedValueOnce({
+      kind: "ok",
+      revision: 7,
+      content: sceneContent(70),
+    });
+    await controller.loadInitialData();
+    expect(controller.getSnapshot().conflictNotice).toBeNull();
+  });
+
+  it("buffers a 409 ok arriving before attachAPI and applies plus shows notice on attachAPI", async () => {
+    const api = fakeApi();
+    api.getFile.mockResolvedValue({
+      kind: "ok",
+      revision: 1,
+      content: rawScene,
+    });
+    api.putFile.mockResolvedValueOnce({
+      kind: "conflict",
+      state: { status: "ok", revision: 2, content: sceneContent(75) },
+    });
+    const controller = new SyncController(api);
+    const scene = await loadScene(controller);
+    emit(controller, scene);
+
+    emit(controller, moveRect(scene, 10));
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS);
+
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      saveStatus: "idle",
+      lastError: null,
+      conflictNotice: null,
+    });
+
+    const excal = fakeExcalidrawAPI();
+    attachAPI(controller, excal);
+
+    expect(excal.updateScene).toHaveBeenCalledTimes(1);
+    expect(excal.updateScene.mock.calls[0][0].elements[0].x).toBe(75);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 2,
+      conflictNotice: { id: 1, revision: 2 },
     });
   });
 });
