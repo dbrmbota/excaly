@@ -93,7 +93,9 @@ export function createSyncApiClient(
             message: "GET /api/file returned an error status",
           };
         }
-        const state = parseFileState(await response.json());
+        const state = parseFileState(
+          (await response.json()) as FileStatePayload,
+        );
         if (!state) {
           return {
             kind: "error",
@@ -120,19 +122,13 @@ export function createSyncApiClient(
           signal,
         });
         if (response.status === 200) {
-          const body: unknown = await response.json();
-          const revision = isRecord(body) ? body.revision : undefined;
-          if (typeof revision !== "number") {
-            return {
-              kind: "error",
-              status: response.status,
-              message: "PUT /api/file returned an unexpected body",
-            };
-          }
+          const { revision } = (await response.json()) as { revision: number };
           return { kind: "ok", revision };
         }
         if (response.status === 409) {
-          const state = parseFileState(await response.json());
+          const state = parseFileState(
+            (await response.json()) as FileStatePayload,
+          );
           if (!state) {
             return {
               kind: "error",
@@ -214,7 +210,7 @@ function parseMessageState(event: Event): FileStatePayload | null {
     return null;
   }
   try {
-    return parseFileState(JSON.parse(data));
+    return parseFileState(JSON.parse(data) as FileStatePayload);
   } catch {
     return null;
   }
@@ -240,33 +236,32 @@ function toGetResult(state: FileStatePayload): GetFileResult {
       };
 }
 
-function parseFileState(body: unknown): FileStatePayload | null {
-  if (!isRecord(body)) {
-    return null;
-  }
-  const { status, revision, content, error } = body;
-  if (typeof revision !== "number") {
+function parseFileState(body: FileStatePayload): FileStatePayload | null {
+  if (body?.status !== "ok" && body?.status !== "invalid") {
     return null;
   }
   const testDebounceMs = parseTestDebounceMs(body.testDebounceMs);
   const debounce = testDebounceMs === undefined ? {} : { testDebounceMs };
-  if (status === "ok" && isRecord(content)) {
-    return { status, revision, content, ...debounce };
+  if (body.status === "ok") {
+    return {
+      status: "ok",
+      revision: body.revision,
+      content: body.content,
+      ...debounce,
+    };
   }
-  if (status === "invalid" && typeof error === "string") {
-    return { status, revision, error, ...debounce };
-  }
-  return null;
+  return {
+    status: "invalid",
+    revision: body.revision,
+    error: body.error,
+    ...debounce,
+  };
 }
 
 function parseTestDebounceMs(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0
     ? value
     : undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function errorMessage(error: unknown): string {
