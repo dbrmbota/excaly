@@ -62,6 +62,10 @@ func runOpen(cmd *cobra.Command, deps openDeps, opts openOptions, filePath strin
 	if err != nil {
 		return err
 	}
+	testDebounce, err := testSaveDebounceFromEnv()
+	if err != nil {
+		return err
+	}
 
 	file, err := filesync.Open(filePath)
 	if err != nil {
@@ -70,6 +74,9 @@ func runOpen(cmd *cobra.Command, deps openDeps, opts openOptions, filePath strin
 	broker := filesync.NewBroker(file.Snapshot().Revision)
 
 	serverOpts := append(slices.Clone(deps.serverOpts), server.WithPort(opts.port), server.WithLogger(logger))
+	if testDebounce > 0 {
+		serverOpts = append(serverOpts, server.WithTestSaveDebounce(testDebounce))
+	}
 	if opts.dev {
 		serverOpts = append(serverOpts, server.WithAPIOnly())
 	}

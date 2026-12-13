@@ -78,6 +78,7 @@ export function SyncStatusBadge({ store }: SyncStatusBadgeProps): ReactElement {
       active={state.pulse}
       data-testid="sync-status-badge"
       data-status={state.key}
+      data-revision={String(snapshot.revision ?? "")}
     >
       {state.label}
     </ChromePill>

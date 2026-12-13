@@ -21,6 +21,14 @@ test-web:
 # Run all test suites.
 test: test-go test-web
 
+# Download the Chromium browser used by the Playwright E2E suite.
+install-e2e:
+    pnpm --dir e2e exec playwright install chromium
+
+# Build ./excaly and run the real-binary Playwright E2E suite against it.
+test-e2e: build
+    pnpm --dir e2e test
+
 # Run Go config verification, linting, and vulnerability scanning.
 lint-go:
     golangci-lint config verify
@@ -32,8 +40,13 @@ lint-web:
     pnpm --dir web lint
     pnpm --dir web typecheck
 
+# Run e2e linting and strict type checking.
+lint-e2e:
+    pnpm --dir e2e lint
+    pnpm --dir e2e typecheck
+
 # Run all lint and static checks.
-lint: lint-go lint-web
+lint: lint-go lint-web lint-e2e
 
 # Run all quality gates and verify the binary compiles.
 check: lint test build
@@ -58,3 +71,4 @@ dev file:
 clean:
     rm -f excaly
     find web/dist -mindepth 1 ! -name '.gitkeep' -delete
+    rm -rf e2e/playwright-report e2e/test-results

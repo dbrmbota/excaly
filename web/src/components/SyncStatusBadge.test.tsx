@@ -190,4 +190,34 @@ describe("SyncStatusBadge", () => {
     expect(badge).toHaveAttribute("data-status", "reconnecting");
     expect(badge).toHaveTextContent("Reconnecting");
   });
+
+  it("renders the numeric revision as data-revision", () => {
+    const state = snapshot({ revision: 7 });
+    const store: SyncSnapshotStore = {
+      subscribe: () => () => {},
+      getSnapshot: () => state,
+    };
+
+    render(<SyncStatusBadge store={store} />);
+
+    expect(screen.getByTestId("sync-status-badge")).toHaveAttribute(
+      "data-revision",
+      "7",
+    );
+  });
+
+  it("renders an empty data-revision when revision is null", () => {
+    const state = snapshot({ revision: null });
+    const store: SyncSnapshotStore = {
+      subscribe: () => () => {},
+      getSnapshot: () => state,
+    };
+
+    render(<SyncStatusBadge store={store} />);
+
+    expect(screen.getByTestId("sync-status-badge")).toHaveAttribute(
+      "data-revision",
+      "",
+    );
+  });
 });

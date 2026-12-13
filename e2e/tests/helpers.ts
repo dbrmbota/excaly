@@ -1,0 +1,293 @@
+import { readFile, stat } from "node:fs/promises";
+import type { Page, Request, Response } from "@playwright/test";
+import { expect } from "@playwright/test";
+
+export interface SceneElement {
+  id: string;
+  type: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  isDeleted?: boolean;
+  backgroundColor?: string;
+  [key: string]: unknown;
+}
+
+export interface DiskScene {
+  elements: SceneElement[];
+  appState: { viewBackgroundColor?: string };
+  files: Record<string, unknown>;
+}
+
+export interface DiskSnapshot {
+  ino: number;
+  mtimeMs: number;
+  content: string;
+}
+
+export interface PutTracker {
+  readonly requests: Request[];
+  readonly responses: Array<{ status: number }>;
+  dispose(): void;
+}
+
+export interface Point {
+  readonly x: number;
+  readonly y: number;
+}
+
+function seedFromId(id: string): number {
+  let seed = 0;
+  for (const ch of id) {
+    seed = (seed * 31 + ch.charCodeAt(0)) % 1_000_000_007;
+  }
+  return seed;
+}
+
+function baseElement(
+  id: string,
+  type: string,
+  patch: Partial<SceneElement>,
+): SceneElement {
+  return {
+    id,
+    type,
+    x: 100,
+    y: 100,
+    width: 180,
+    height: 120,
+    angle: 0,
+    strokeColor: "#1e1e1e",
+    backgroundColor: "transparent",
+    fillStyle: "solid",
+    strokeWidth: 2,
+    strokeStyle: "solid",
+    roughness: 1,
+    opacity: 100,
+    groupIds: [],
+    frameId: null,
+    index: "a0",
+    roundness: { type: 3 },
+    seed: seedFromId(id),
+    version: 1,
+    versionNonce: seedFromId(id) + 1,
+    isDeleted: false,
+    boundElements: null,
+    updated: 1,
+    link: null,
+    locked: false,
+    ...patch,
+  };
+}
+
+export function makeRectangleElement(
+  id: string,
+  patch: Partial<SceneElement> = {},
+): SceneElement {
+  return baseElement(id, "rectangle", patch);
+}
+
+export function makeTextElement(
+  id: string,
+  text: string,
+  patch: Partial<SceneElement> = {},
+): SceneElement {
+  return baseElement(id, "text", {
+    width: Math.max(40, text.length * 12),
+    height: 25,
+    fontSize: 20,
+    fontFamily: 5,
+    text,
+    rawText: text,
+    originalText: text,
+    lineHeight: 1.25,
+    textAlign: "left",
+    verticalAlign: "top",
+    containerId: null,
+    autoResize: true,
+    ...patch,
+  });
+}
+
+export function makeScene(options: {
+  elements: readonly SceneElement[];
+  viewBackgroundColor?: string;
+}): string {
+  return JSON.stringify({
+    type: "excalidraw",
+    version: 2,
+    source: "https://excalidraw.com",
+    elements: options.elements,
+    appState: {
+      gridSize: null,
+      viewBackgroundColor: options.viewBackgroundColor ?? "#ffffff",
+    },
+    files: {},
+  });
+}
+
+export async function readDiskScene(filePath: string): Promise<DiskScene> {
+  const raw = await readFile(filePath, "utf8");
+  return JSON.parse(raw) as DiskScene;
+}
+
+export async function snapshotDisk(filePath: string): Promise<DiskSnapshot> {
+  const [stats, content] = await Promise.all([
+    stat(filePath),
+    readFile(filePath, "utf8"),
+  ]);
+  return { ino: stats.ino, mtimeMs: stats.mtimeMs, content };
+}
+
+export async function waitForEditorReady(
+  page: Page,
+  revision = "1",
+): Promise<void> {
+  await expect(page.getByTestId("excalidraw-container")).toBeVisible();
+  await expect(
+    page.locator("canvas.excalidraw__canvas.interactive"),
+  ).toBeVisible();
+  const badge = page.getByTestId("sync-status-badge");
+  await expect(badge).toHaveAttribute("data-status", "connected");
+  await expect(badge).toHaveAttribute("data-revision", revision);
+}
+
+export async function drawRectangle(
+  page: Page,
+  from: Point = { x: 220, y: 220 },
+  to: Point = { x: 420, y: 360 },
+): Promise<void> {
+  await page.getByTestId("toolbar-rectangle").locator("..").click();
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await page.mouse.move(to.x, to.y, { steps: 5 });
+  await page.mouse.up();
+}
+
+export async function panAndZoom(page: Page): Promise<void> {
+  await page.locator(".zoom-in-button").click();
+  await page.getByTestId("toolbar-hand").locator("..").click();
+  await page.mouse.move(320, 300);
+  await page.mouse.down();
+  await page.mouse.move(410, 360, { steps: 5 });
+  await page.mouse.up();
+}
+
+export async function sampleStaticCanvasColor(
+  page: Page,
+  x: number,
+  y: number,
+): Promise<string> {
+  return page.evaluate(
+    ({ x: px, y: py }) => {
+      const canvas = document.querySelector<HTMLCanvasElement>(
+        "canvas.excalidraw__canvas.static",
+      );
+      if (canvas === null) {
+        throw new Error("static canvas not found");
+      }
+      const ctx = canvas.getContext("2d");
+      if (ctx === null) {
+        throw new Error("static canvas context unavailable");
+      }
+      const dpr = window.devicePixelRatio || 1;
+      const data = ctx.getImageData(
+        Math.round(px * dpr),
+        Math.round(py * dpr),
+        1,
+        1,
+      ).data;
+      const hex = (n: number): string => n.toString(16).padStart(2, "0");
+      return `#${hex(data[0])}${hex(data[1])}${hex(data[2])}`;
+    },
+    { x, y },
+  );
+}
+
+export async function readLiveSceneElements(
+  page: Page,
+): Promise<SceneElement[]> {
+  await page
+    .locator("canvas.excalidraw__canvas.interactive")
+    .click({ position: { x: 640, y: 650 } });
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.press("ControlOrMeta+c");
+  const text = await page.evaluate(() => navigator.clipboard.readText());
+  await page.keyboard.press("Escape");
+  const parsed = JSON.parse(text) as {
+    type?: unknown;
+    elements?: unknown;
+  };
+  if (
+    parsed.type !== "excalidraw/clipboard" ||
+    !Array.isArray(parsed.elements)
+  ) {
+    throw new Error(`unexpected clipboard payload: ${text.slice(0, 200)}`);
+  }
+  return parsed.elements as SceneElement[];
+}
+
+function isPutFileRequest(request: Request): boolean {
+  if (request.method() !== "PUT") {
+    return false;
+  }
+  try {
+    return new URL(request.url()).pathname === "/api/file";
+  } catch {
+    return false;
+  }
+}
+
+export function trackPutRequests(page: Page): PutTracker {
+  const requests: Request[] = [];
+  const responses: Array<{ status: number }> = [];
+  const onRequest = (request: Request): void => {
+    if (isPutFileRequest(request)) {
+      requests.push(request);
+    }
+  };
+  const onResponse = (response: Response): void => {
+    if (isPutFileRequest(response.request())) {
+      responses.push({ status: response.status() });
+    }
+  };
+  page.on("request", onRequest);
+  page.on("response", onResponse);
+  return {
+    requests,
+    responses,
+    dispose(): void {
+      page.off("request", onRequest);
+      page.off("response", onResponse);
+    },
+  };
+}
+
+export async function assertNoUnexpectedWrites(
+  page: Page,
+  filePath: string,
+  tracker: PutTracker,
+  before: DiskSnapshot,
+  windowMs = 650,
+): Promise<void> {
+  const countBefore = tracker.requests.length;
+  let sawPut = false;
+  try {
+    await page.waitForEvent("request", {
+      timeout: windowMs,
+      predicate: isPutFileRequest,
+    });
+    sawPut = true;
+  } catch {
+    sawPut = false;
+  }
+  expect(sawPut, "unexpected PUT /api/file during observation window").toBe(
+    false,
+  );
+  expect(tracker.requests.length).toBe(countBefore);
+  const after = await snapshotDisk(filePath);
+  expect(after.ino).toBe(before.ino);
+  expect(after.mtimeMs).toBe(before.mtimeMs);
+  expect(after.content).toBe(before.content);
+}

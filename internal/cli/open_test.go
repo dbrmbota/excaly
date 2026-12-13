@@ -351,6 +351,46 @@ func TestOpenRejectsInvalidLogLevelBeforeCreatingFile(t *testing.T) {
 	assertNotCreated(t, path)
 }
 
+func TestOpenRejectsInvalidTestSaveDebounceBeforeCreatingFile(t *testing.T) {
+	t.Setenv(TestSaveDebounceEnv, "abc")
+	path := openTestMissingScenePath(t)
+	root := newRootCmd(BuildInfo{}, openTestDeps(&fakeBrowser{}))
+	root.SetOut(io.Discard)
+	root.SetErr(io.Discard)
+	root.SetArgs([]string{"open", path, "--no-open"})
+	err := root.ExecuteContext(context.Background())
+	if err == nil || !strings.Contains(err.Error(), TestSaveDebounceEnv) {
+		t.Errorf("open with invalid %s: error = %v, want %s error", TestSaveDebounceEnv, err, TestSaveDebounceEnv)
+	}
+	assertNotCreated(t, path)
+}
+
+func TestOpenPropagatesTestSaveDebounceEnvToAPI(t *testing.T) {
+	t.Setenv(TestSaveDebounceEnv, "3000")
+	fb := &fakeBrowser{}
+	run := startOpenRun(t, newRootCmd(BuildInfo{}, openTestDeps(fb)), "open", openTestScenePath(t), "--no-open")
+	authURL := run.authURL(t)
+	base := openTestBase(authURL)
+	client := openTestBrowserClient(t, authURL)
+
+	status, body := openTestGet(t, client, base+"api/file")
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/file status = %d, want 200", status)
+	}
+	var file struct {
+		TestDebounceMs *int64 `json:"testDebounceMs"`
+	}
+	if err := json.Unmarshal([]byte(body), &file); err != nil {
+		t.Fatalf("GET /api/file body %q: %v", body, err)
+	}
+	if file.TestDebounceMs == nil || *file.TestDebounceMs != 3000 {
+		t.Errorf("testDebounceMs = %v, want 3000", file.TestDebounceMs)
+	}
+	if err := run.stop(t); err != nil {
+		t.Fatalf("ExecuteContext() error = %v, want nil", err)
+	}
+}
+
 func TestOpenDevFlagIsHiddenFromHelp(t *testing.T) {
 	root := newRootCmd(BuildInfo{}, openTestDeps(&fakeBrowser{}))
 	devFlag := findOpenCmd(t, root).Flags().Lookup("dev")

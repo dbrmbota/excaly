@@ -112,3 +112,44 @@ jobs:
         run: pnpm --dir web install --frozen-lockfile
       - name: Build binary
         run: just build
+
+  test-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: |
+            web/pnpm-lock.yaml
+            e2e/pnpm-lock.yaml
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: "1"
+      - name: Install web dependencies
+        run: pnpm --dir web install --frozen-lockfile
+      - name: Install e2e dependencies
+        run: pnpm --dir e2e install --frozen-lockfile
+      - name: Lint e2e
+        run: just lint-e2e
+      - name: Install Chromium
+        run: pnpm --dir e2e exec playwright install --with-deps chromium
+      - name: Test e2e
+        run: just test-e2e
+      - name: Upload Playwright artifacts
+        if: ${{ !cancelled() && failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: |
+            e2e/playwright-report/
+            e2e/test-results/
+          retention-days: 7
