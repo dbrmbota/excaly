@@ -15,6 +15,56 @@ browser using Excalidraw. Edits you make in the browser save straight to disk,
 and edits made to the file on disk (for example by an AI agent) appear in the
 browser right away. No manual export or import, and no cloud sync required.
 
+## Installation
+
+`excaly` runs on macOS (`arm64`, `amd64`) and Linux (`amd64`, `arm64`).
+
+### Homebrew (macOS and Linux)
+
+```bash
+brew install dbrmbota/tap/excaly
+```
+
+On macOS, `excaly` is not signed or notarized with an Apple Developer ID. If
+macOS blocks it from running, remove the quarantine attribute:
+
+```bash
+xattr -dr com.apple.quarantine "$(brew --prefix)/Caskroom/excaly"
+```
+
+### GitHub Releases
+
+Download `excaly_<version>_<os>_<arch>.tar.gz` for your platform from
+[GitHub Releases](https://github.com/dbrmbota/excaly/releases). Verify the
+download against `checksums.txt`, extract the archive, and put `excaly` on
+your `PATH`.
+
+## Usage
+
+```bash
+excaly open <file>
+excaly version
+```
+
+`excaly open` starts a local server and opens the file in your browser. If
+the file does not exist, it creates the file when the parent directory exists.
+Press `Ctrl+C` to shut down cleanly.
+
+`excaly version` prints the version, commit, and build date.
+
+Flags for `excaly open`:
+
+- `--port <int>`: loopback port to bind on `127.0.0.1`. Default `0` picks a
+  free port.
+- `--no-open`: print the URL without opening a browser. Default `false`.
+
+Environment variable:
+
+- `BROWSER`: custom browser executable to open the URL with, instead of the
+  system default. A `:`-separated list is tried in order. Use `%s` in an
+  entry to choose where the URL goes; without it, the URL is passed as the
+  final argument.
+
 ## Why `excaly`?
 
 Chat is a good way to talk to an AI coding agent, but it is weak for

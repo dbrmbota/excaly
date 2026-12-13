@@ -1,0 +1,75 @@
+version: 2
+
+project_name: excaly
+
+before:
+  hooks:
+    - pnpm --dir web install --frozen-lockfile
+    - just build-web
+
+builds:
+  - id: excaly
+    main: ./cmd/excaly
+    binary: excaly
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.ShortCommit}} -X main.date={{.Date}}
+
+archives:
+  - id: excaly
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+changelog:
+  use: github
+  sort: asc
+  abbrev: 7
+  filters:
+    exclude:
+      - '^docs(\([^)]+\))?:'
+      - '^test(\([^)]+\))?:'
+      - '^ci(\([^)]+\))?:'
+      - '^chore(\([^)]+\))?:'
+      - 'Merge pull request'
+      - 'Merge branch'
+  groups:
+    - title: Features
+      regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
+      order: 0
+    - title: Bug Fixes
+      regexp: '^.*?fix(\([[:word:]]+\))??!?:.+$'
+      order: 1
+    - title: Other Changes
+      order: 999
+
+homebrew_casks:
+  - name: excaly
+    ids:
+      - excaly
+    binaries:
+      - excaly
+    homepage: "https://github.com/dbrmbota/excaly"
+    description: "Edit .excalidraw files in your browser, in sync with disk"
+    directory: Casks
+    skip_upload: auto
+    caveats: |-
+      On macOS, excaly is not signed or notarized with an Apple Developer ID.
+      If macOS blocks it from running, remove the quarantine attribute:
+        xattr -dr com.apple.quarantine "$(brew --prefix)/Caskroom/excaly"
+    repository:
+      owner: dbrmbota
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"

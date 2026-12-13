@@ -69,6 +69,7 @@ dev file:
 
 # Remove the built binary and generated web assets. Keeps web/dist/.gitkeep.
 clean:
+    rm -rf dist
     rm -f excaly
     find web/dist -mindepth 1 ! -name '.gitkeep' -delete
     rm -rf e2e/playwright-report e2e/test-results

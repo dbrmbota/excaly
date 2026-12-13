@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call:
 
 permissions:
   contents: read
@@ -46,6 +47,15 @@ jobs:
         run: pnpm --dir web install --frozen-lockfile
       - name: Lint web
         run: just lint-web
+
+  lint-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          version: "~> v2"
+          args: check
 
   test-go:
     strategy:
