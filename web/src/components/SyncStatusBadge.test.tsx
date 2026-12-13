@@ -78,6 +78,22 @@ describe("deriveSyncBadgeState", () => {
       pulse: false,
     },
     {
+      description: "an in-flight saving wins over an invalid disk",
+      snapshot: snapshot({ phase: "invalid", saveStatus: "saving" }),
+      key: "saving",
+      label: "Saving",
+      tone: "info",
+      pulse: true,
+    },
+    {
+      description: "a save error wins over an invalid disk",
+      snapshot: snapshot({ phase: "invalid", saveStatus: "error" }),
+      key: "save-error",
+      label: "Save failed",
+      tone: "danger",
+      pulse: false,
+    },
+    {
       description: "a pending edit is saving",
       snapshot: snapshot({ saveStatus: "pending" }),
       key: "saving",

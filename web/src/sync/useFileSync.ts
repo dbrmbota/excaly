@@ -21,6 +21,7 @@ export interface FileSync {
   ) => void;
   readonly attachAPI: (api: ExcalidrawImperativeAPI) => void;
   readonly dismissConflictNotice: () => void;
+  readonly forceOverwrite: () => void;
 }
 
 export function useFileSync(api?: SyncApiClient): FileSync {
@@ -61,6 +62,10 @@ export function useFileSync(api?: SyncApiClient): FileSync {
     () => controller.dismissConflictNotice(),
     [controller],
   );
+  const forceOverwrite = useCallback(
+    () => controller.forceOverwrite(),
+    [controller],
+  );
 
   return {
     store,
@@ -68,5 +73,6 @@ export function useFileSync(api?: SyncApiClient): FileSync {
     handleChange,
     attachAPI,
     dismissConflictNotice,
+    forceOverwrite,
   };
 }

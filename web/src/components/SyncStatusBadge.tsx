@@ -35,10 +35,13 @@ export function deriveSyncBadgeState(snapshot: SyncSnapshot): SyncBadgeState {
   if (snapshot.phase === "error") {
     return badgeState("sync-error", "Sync error", "danger", false);
   }
+  if (snapshot.saveStatus === "saving") {
+    return badgeState("saving", "Saving", "info", true);
+  }
   if (snapshot.phase === "invalid") {
     return badgeState("paused", "Sync paused", "warning", false);
   }
-  if (snapshot.saveStatus === "pending" || snapshot.saveStatus === "saving") {
+  if (snapshot.saveStatus === "pending") {
     return badgeState("saving", "Saving", "info", true);
   }
   if (snapshot.saveStatus === "saved") {

@@ -2,6 +2,7 @@ import { Excalidraw } from "@excalidraw/excalidraw";
 import type { ReactElement } from "react";
 import { useCallback } from "react";
 import { ConflictNotice } from "@/components/ConflictNotice";
+import { InvalidDiskBanner } from "@/components/InvalidDiskBanner";
 import { SyncStatusBadge } from "@/components/SyncStatusBadge";
 import { configureExcalidrawAssetPath } from "@/excalidrawAssets";
 import { useFileSync } from "@/sync/useFileSync";
@@ -13,6 +14,7 @@ export function ExcalidrawEditor(): ReactElement {
     handleChange,
     attachAPI,
     dismissConflictNotice,
+    forceOverwrite,
     store,
   } = useFileSync();
   const renderTopRightUI = useCallback(
@@ -31,6 +33,7 @@ export function ExcalidrawEditor(): ReactElement {
         renderTopRightUI={renderTopRightUI}
       >
         <ConflictNotice store={store} onDismiss={dismissConflictNotice} />
+        <InvalidDiskBanner store={store} onOverwrite={forceOverwrite} />
       </Excalidraw>
     </div>
   );

@@ -34,7 +34,13 @@ type FakeExcalidrawAPI = {
   readonly updateScene: Mock;
   readonly addFiles: Mock;
   readonly getFiles: Mock;
+  readonly getAppState: Mock;
   readonly getSceneElements: () => readonly OrderedExcalidrawElement[];
+  readonly setSyncedScene: (
+    elements: readonly OrderedExcalidrawElement[],
+    appState: AppState,
+    files: BinaryFiles,
+  ) => void;
 };
 
 const captured = vi.hoisted(() => ({
@@ -96,7 +102,13 @@ function createFakeExcalidrawAPI(): FakeExcalidrawAPI {
       }
     }),
     getFiles: vi.fn(() => files),
+    getAppState: vi.fn(() => appState as AppState),
     getSceneElements: () => elements,
+    setSyncedScene: (nextElements, nextAppState, nextFiles) => {
+      elements = nextElements;
+      appState = { ...nextAppState };
+      files = nextFiles;
+    },
   };
 }
 
@@ -207,6 +219,26 @@ function emitSse(content: Record<string, unknown>, revision: number): void {
   act(() => source().emitScene({ status: "ok", revision, content }));
 }
 
+function emitSseInvalid(revision: number, error: string): void {
+  act(() => source().emitInvalid({ status: "invalid", revision, error }));
+}
+
+function movedElements(
+  elements: readonly OrderedExcalidrawElement[],
+  x: number,
+): OrderedExcalidrawElement[] {
+  return elements.map((el) =>
+    el.id === "r1"
+      ? {
+          ...el,
+          x,
+          version: el.version + 1,
+          versionNonce: el.versionNonce + 1,
+        }
+      : el,
+  ) as OrderedExcalidrawElement[];
+}
+
 function emitSseOpen(): void {
   act(() => source().emitOpen());
 }
@@ -220,6 +252,7 @@ function emitChange(
   appState: AppState,
   files: BinaryFiles,
 ): void {
+  captured.api?.setSyncedScene(elements, appState, files);
   act(() => {
     captured.props?.onChange?.(elements, appState, files);
   });
@@ -664,6 +697,336 @@ describe("ExcalidrawEditor sync wiring", () => {
     expect(badge()).toHaveAttribute("data-status", "paused");
     expect(screen.queryByTestId("conflict-notice")).not.toBeInTheDocument();
     expect(putBodies(fetchMock)).toHaveLength(1);
+  });
+
+  it("shows the invalid banner, blocks auto-saves, then recovers on a valid SSE scene with no echo PUTs or Excalidraw re-renders", async () => {
+    const { fetchMock } = mountEditor();
+    const scene = await loadInitialData();
+    const appState = scene.appState as AppState;
+    emitSseOpen();
+    await wait(0);
+    const rendersBefore = captured.renders;
+
+    emitSseInvalid(2, "bad json");
+    expect(screen.getByTestId("invalid-disk-banner")).toHaveAttribute(
+      "data-revision",
+      "2",
+    );
+    expect(badge()).toHaveAttribute("data-status", "paused");
+
+    emitChange(movedElements(scene.elements, 40), appState, scene.files);
+    await wait(80);
+    expect(putBodies(fetchMock)).toHaveLength(0);
+    expect(screen.getByTestId("invalid-disk-banner")).toBeInTheDocument();
+
+    emitSse(remoteScene, 3);
+    expect(screen.queryByTestId("invalid-disk-banner")).not.toBeInTheDocument();
+    expect(excalidrawApi().getSceneElements()[0].x).toBe(90);
+    expect(screen.getByTestId("conflict-notice")).toHaveAttribute(
+      "data-revision",
+      "3",
+    );
+    expect(badge()).toHaveAttribute("data-status", "connected");
+
+    await wait(80);
+    expect(putBodies(fetchMock)).toHaveLength(0);
+    expect(captured.renders).toBe(rendersBefore);
+  });
+
+  it("two-step force-overwrite hides the banner immediately, saves with force true, and resumes sync without a conflict notice or Excalidraw re-renders", async () => {
+    vi.useFakeTimers();
+    const { fetchMock } = mountEditor();
+    let putCount = 0;
+    fetchMock.mockImplementation(async (_input, init) => {
+      if (init?.method === "PUT") {
+        putCount += 1;
+        return new Response(
+          JSON.stringify({ status: "ok", revision: putCount === 1 ? 3 : 4 }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          status: "ok",
+          revision: 1,
+          content: rawScene,
+          testDebounceMs: 20,
+        }),
+        { status: 200 },
+      );
+    });
+
+    const scene = await loadInitialData();
+    const appState = scene.appState as AppState;
+    emitSseOpen();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const rendersBefore = captured.renders;
+
+    emitSseInvalid(2, "bad json");
+    emitChange(movedElements(scene.elements, 40), appState, scene.files);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(putBodies(fetchMock)).toHaveLength(0);
+    expect(badge()).toHaveAttribute("data-status", "paused");
+
+    fireEvent.click(screen.getByTestId("invalid-disk-overwrite"));
+    expect(putBodies(fetchMock)).toHaveLength(0);
+    expect(screen.getByTestId("invalid-disk-banner")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("invalid-disk-confirm"));
+    expect(screen.queryByTestId("invalid-disk-banner")).not.toBeInTheDocument();
+    expect(badge()).toHaveAttribute("data-status", "saving");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(badge()).toHaveAttribute("data-status", "saved");
+    expect(putBodies(fetchMock)).toHaveLength(1);
+    expect(putBodies(fetchMock)[0]).toMatchObject({
+      baseRevision: 2,
+      force: true,
+    });
+    expect(putBodies(fetchMock)[0].content.elements[0].x).toBe(40);
+    expect(screen.queryByTestId("conflict-notice")).not.toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DEFAULT_SAVED_SETTLE_MS);
+    });
+    expect(badge()).toHaveAttribute("data-status", "connected");
+
+    emitChange(
+      movedElements(excalidrawApi().getSceneElements(), 120),
+      appState,
+      scene.files,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(putBodies(fetchMock)).toHaveLength(2);
+    expect(putBodies(fetchMock)[1]).toMatchObject({
+      baseRevision: 3,
+      force: false,
+    });
+    expect(captured.renders).toBe(rendersBefore);
+  });
+
+  it("force-overwrite 409 ok reloads the disk scene with no echo PUTs, shows the conflict notice, and does not re-render Excalidraw", async () => {
+    vi.useFakeTimers();
+    const { fetchMock } = mountEditor();
+    let putCount = 0;
+    fetchMock.mockImplementation(async (_input, init) => {
+      if (init?.method === "PUT") {
+        putCount += 1;
+        if (putCount === 1) {
+          return new Response(
+            JSON.stringify({
+              status: "ok",
+              revision: 3,
+              content: remoteScene,
+            }),
+            { status: 409 },
+          );
+        }
+        return new Response(JSON.stringify({ status: "ok", revision: 4 }), {
+          status: 200,
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          status: "ok",
+          revision: 1,
+          content: rawScene,
+          testDebounceMs: 20,
+        }),
+        { status: 200 },
+      );
+    });
+
+    const scene = await loadInitialData();
+    const appState = scene.appState as AppState;
+    emitSseOpen();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const rendersBefore = captured.renders;
+
+    emitSseInvalid(2, "bad json");
+    emitChange(movedElements(scene.elements, 40), appState, scene.files);
+
+    fireEvent.click(screen.getByTestId("invalid-disk-overwrite"));
+    fireEvent.click(screen.getByTestId("invalid-disk-confirm"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    expect(screen.queryByTestId("invalid-disk-banner")).not.toBeInTheDocument();
+    expect(excalidrawApi().getSceneElements()[0].x).toBe(90);
+    expect(screen.getByTestId("conflict-notice")).toHaveAttribute(
+      "data-revision",
+      "3",
+    );
+    expect(badge()).toHaveAttribute("data-status", "connected");
+    expect(putBodies(fetchMock)).toHaveLength(1);
+    expect(captured.renders).toBe(rendersBefore);
+  });
+
+  it("force-overwrite 500 reappears with an inline error and a retry succeeds", async () => {
+    vi.useFakeTimers();
+    const { fetchMock } = mountEditor();
+    let putCount = 0;
+    fetchMock.mockImplementation(async (_input, init) => {
+      if (init?.method === "PUT") {
+        putCount += 1;
+        if (putCount === 1) {
+          return new Response(JSON.stringify({ error: "boom" }), {
+            status: 500,
+          });
+        }
+        return new Response(JSON.stringify({ status: "ok", revision: 3 }), {
+          status: 200,
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          status: "ok",
+          revision: 1,
+          content: rawScene,
+          testDebounceMs: 20,
+        }),
+        { status: 200 },
+      );
+    });
+
+    const scene = await loadInitialData();
+    const appState = scene.appState as AppState;
+    emitSseOpen();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    emitSseInvalid(2, "bad json");
+    emitChange(movedElements(scene.elements, 40), appState, scene.files);
+
+    fireEvent.click(screen.getByTestId("invalid-disk-overwrite"));
+    fireEvent.click(screen.getByTestId("invalid-disk-confirm"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(screen.getByTestId("invalid-disk-banner")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("invalid-disk-overwrite-error"),
+    ).toHaveTextContent(/Overwrite failed/);
+    expect(badge()).toHaveAttribute("data-status", "save-error");
+    expect(excalidrawApi().updateScene).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("invalid-disk-overwrite"));
+    fireEvent.click(screen.getByTestId("invalid-disk-confirm"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(screen.queryByTestId("invalid-disk-banner")).not.toBeInTheDocument();
+    expect(badge()).toHaveAttribute("data-status", "saved");
+    expect(putBodies(fetchMock)).toHaveLength(2);
+    expect(putBodies(fetchMock)[1]).toMatchObject({
+      baseRevision: 2,
+      force: true,
+    });
+    expect(screen.queryByTestId("conflict-notice")).not.toBeInTheDocument();
+  });
+
+  it("shows the banner when opening an already-invalid file, blocks auto-saves, and force-overwrites to resume sync", async () => {
+    vi.useFakeTimers();
+    const { fetchMock } = mountEditor();
+    let putCount = 0;
+    fetchMock.mockImplementation(async (_input, init) => {
+      if (init?.method === "PUT") {
+        putCount += 1;
+        return new Response(
+          JSON.stringify({ status: "ok", revision: putCount + 1 }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          status: "invalid",
+          revision: 1,
+          error: "bad json",
+          testDebounceMs: 20,
+        }),
+        { status: 200 },
+      );
+    });
+
+    const initialData = captured.props?.initialData as
+      | (() => Promise<RestoredDataState | null>)
+      | undefined;
+    if (!initialData) {
+      throw new Error("Excalidraw initialData was not provided");
+    }
+    const loaded = await act(() => initialData());
+    expect(loaded).toBeNull();
+
+    emitSseOpen();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const rendersBefore = captured.renders;
+
+    expect(screen.getByTestId("invalid-disk-banner")).toBeInTheDocument();
+    expect(badge()).toHaveAttribute("data-status", "paused");
+
+    const drawn = restore(rawScene as never, null, null);
+    emitChange(
+      movedElements(drawn.elements, 40),
+      drawn.appState as AppState,
+      drawn.files,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(putBodies(fetchMock)).toHaveLength(0);
+    expect(screen.getByTestId("invalid-disk-banner")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("invalid-disk-overwrite"));
+    fireEvent.click(screen.getByTestId("invalid-disk-confirm"));
+    expect(screen.queryByTestId("invalid-disk-banner")).not.toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(badge()).toHaveAttribute("data-status", "saved");
+    expect(putBodies(fetchMock)).toHaveLength(1);
+    expect(putBodies(fetchMock)[0]).toMatchObject({
+      baseRevision: 1,
+      force: true,
+    });
+    expect(putBodies(fetchMock)[0].content.elements[0].x).toBe(40);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DEFAULT_SAVED_SETTLE_MS);
+    });
+    expect(badge()).toHaveAttribute("data-status", "connected");
+
+    emitChange(
+      movedElements(excalidrawApi().getSceneElements(), 120),
+      drawn.appState as AppState,
+      drawn.files,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(putBodies(fetchMock)).toHaveLength(2);
+    expect(putBodies(fetchMock)[1].baseRevision).toBe(2);
+    expect(captured.renders).toBe(rendersBefore);
   });
 });
 

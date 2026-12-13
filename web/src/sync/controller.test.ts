@@ -87,6 +87,10 @@ function fakeExcalidrawAPI(files: BinaryFiles = {}) {
     updateScene: vi.fn(),
     addFiles: vi.fn(),
     getFiles: vi.fn(() => files),
+    getSceneElements: vi.fn<() => readonly OrderedExcalidrawElement[]>(
+      () => [],
+    ),
+    getAppState: vi.fn<() => AppState>(() => ({}) as AppState),
   };
 }
 
@@ -1263,6 +1267,657 @@ describe("SyncController live SSE", () => {
       phase: "ready",
       revision: 2,
       conflictNotice: { id: 1, revision: 2 },
+    });
+  });
+});
+
+describe("SyncController invalid-disk recovery and forceOverwrite", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function setLive(
+    excal: ReturnType<typeof fakeExcalidrawAPI>,
+    scene: Scene,
+  ): void {
+    excal.getSceneElements.mockReturnValue(scene.elements);
+    excal.getAppState.mockReturnValue(scene.appState);
+    excal.getFiles.mockReturnValue(scene.files);
+  }
+
+  async function loadReady(): Promise<{
+    api: ReturnType<typeof fakeApi>;
+    controller: SyncController;
+    scene: Scene;
+    excal: ReturnType<typeof fakeExcalidrawAPI>;
+  }> {
+    const api = fakeApi();
+    api.getFile.mockResolvedValue({
+      kind: "ok",
+      revision: 1,
+      content: rawScene,
+    });
+    const controller = new SyncController(api);
+    const scene = await loadScene(controller);
+    const excal = fakeExcalidrawAPI();
+    attachAPI(controller, excal);
+    emit(controller, scene);
+    return { api, controller, scene, excal };
+  }
+
+  async function loadInvalidViaSse(revision = 4, error = "bad disk") {
+    const ctx = await loadReady();
+    emitInvalid(ctx.api, { status: "invalid", revision, error });
+    return ctx;
+  }
+
+  it("recovers from SSE invalid to a newer valid scene with a conflict notice and no echo PUTs, then saves with the new revision", async () => {
+    const { api, controller, scene, excal } = await loadInvalidViaSse();
+    excal.updateScene.mockImplementation((update) => {
+      emit(controller, sceneFromUpdate(update));
+    });
+
+    emit(controller, moveRect(scene, 99));
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS * 3);
+    expect(api.putFile).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().phase).toBe("invalid");
+
+    emitScene(api, { status: "ok", revision: 5, content: remoteWithFile });
+
+    expect(excal.addFiles).toHaveBeenCalledTimes(1);
+    expect(excal.addFiles.mock.calls[0][0]).toEqual([
+      expect.objectContaining({ id: "f1" }),
+    ]);
+    expect(excal.updateScene).toHaveBeenCalledTimes(1);
+    const update = excal.updateScene.mock.calls[0][0];
+    expect(Object.keys(update.appState).sort()).toEqual([
+      "gridModeEnabled",
+      "gridSize",
+      "gridStep",
+      "viewBackgroundColor",
+    ]);
+    expect(update.captureUpdate).toBe(CaptureUpdateAction.NEVER);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 5,
+      diskError: null,
+      saveStatus: "idle",
+      conflictNotice: { id: 1, revision: 5 },
+    });
+
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS * 3);
+    expect(api.putFile).not.toHaveBeenCalled();
+
+    api.putFile.mockResolvedValueOnce({ kind: "ok", revision: 6 });
+    emit(controller, setBackground(sceneFromUpdate(update), "#123456"));
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS);
+    expect(api.putFile).toHaveBeenCalledTimes(1);
+    expect(api.putFile.mock.calls[0][0]).toMatchObject({
+      baseRevision: 5,
+      force: false,
+    });
+    expect(controller.getSnapshot()).toMatchObject({
+      revision: 6,
+      saveStatus: "saved",
+    });
+  });
+
+  it("clears a pre-invalid pending edit so SSE recovery is not blocked by it", async () => {
+    const { api, controller, scene, excal } = await loadReady();
+    emit(controller, moveRect(scene, 10));
+    emitInvalid(api, { status: "invalid", revision: 2, error: "bad disk" });
+
+    emitScene(api, { status: "ok", revision: 3, content: sceneContent(50) });
+
+    expect(excal.updateScene).toHaveBeenCalledTimes(1);
+    expect(excal.updateScene.mock.calls[0][0].elements[0].x).toBe(50);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 3,
+      conflictNotice: { id: 1, revision: 3 },
+    });
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS * 3);
+    expect(api.putFile).not.toHaveBeenCalled();
+  });
+
+  it("stays invalid without a notice when the recovery scene fails restoreScene, and force-overwrites with force false", async () => {
+    const { api, controller, scene, excal } = await loadInvalidViaSse();
+
+    emitScene(api, {
+      status: "ok",
+      revision: 5,
+      content: { elements: "bad" },
+    });
+
+    expect(excal.updateScene).not.toHaveBeenCalled();
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "invalid",
+      revision: 5,
+      conflictNotice: null,
+    });
+    expect(controller.getSnapshot().diskError).toEqual(expect.any(String));
+    expect(controller.getSnapshot().diskError).not.toBe("");
+
+    setLive(excal, moveRect(scene, 10));
+    api.putFile.mockResolvedValueOnce({ kind: "ok", revision: 6 });
+    controller.forceOverwrite();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(api.putFile.mock.calls[0][0]).toMatchObject({
+      baseRevision: 5,
+      force: false,
+    });
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 6,
+      saveStatus: "saved",
+    });
+  });
+
+  it("buffers an SSE scene arriving while invalid before attachAPI and applies it with a notice on attach", async () => {
+    const api = fakeApi();
+    api.getFile.mockResolvedValue({
+      kind: "ok",
+      revision: 1,
+      content: rawScene,
+    });
+    const controller = new SyncController(api);
+    await loadScene(controller);
+
+    emitInvalid(api, { status: "invalid", revision: 2, error: "bad disk" });
+    emitScene(api, { status: "ok", revision: 3, content: sceneContent(40) });
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "invalid",
+      revision: 2,
+    });
+
+    const excal = fakeExcalidrawAPI();
+    attachAPI(controller, excal);
+
+    expect(excal.updateScene).toHaveBeenCalledTimes(1);
+    expect(excal.updateScene.mock.calls[0][0].elements[0].x).toBe(40);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 3,
+      conflictNotice: { id: 1, revision: 3 },
+    });
+  });
+
+  it("ignores stale SSE scenes at or below the invalid revision", async () => {
+    const { api, controller, excal } = await loadInvalidViaSse();
+
+    emitScene(api, { status: "ok", revision: 4, content: sceneContent(50) });
+    emitScene(api, { status: "ok", revision: 3, content: sceneContent(60) });
+
+    expect(excal.updateScene).not.toHaveBeenCalled();
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "invalid",
+      revision: 4,
+      diskError: "bad disk",
+      conflictNotice: null,
+    });
+  });
+
+  it("recovers on reconnect catch-up GET from invalid with a notice and no echo PUTs", async () => {
+    const { api, controller, excal } = await loadReady();
+    emitInvalid(api, { status: "invalid", revision: 2, error: "bad disk" });
+    api.getFile.mockResolvedValueOnce({
+      kind: "ok",
+      revision: 3,
+      content: sceneContent(60),
+    });
+
+    emitOpen(api);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(api.getFile).toHaveBeenCalledTimes(2);
+    expect(excal.updateScene).toHaveBeenCalledTimes(1);
+    expect(excal.updateScene.mock.calls[0][0].elements[0].x).toBe(60);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 3,
+      diskError: null,
+      conflictNotice: { id: 1, revision: 3 },
+    });
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS * 3);
+    expect(api.putFile).not.toHaveBeenCalled();
+  });
+
+  it("updates revision and diskError and clears a prior overwrite error on reconnect GET invalid", async () => {
+    const { api, controller, scene, excal } = await loadInvalidViaSse(2);
+    setLive(excal, moveRect(scene, 10));
+    api.putFile.mockResolvedValueOnce({
+      kind: "error",
+      status: 500,
+      message: "boom",
+    });
+    controller.forceOverwrite();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.getSnapshot()).toMatchObject({
+      saveStatus: "error",
+      lastError: "boom",
+    });
+
+    api.getFile.mockResolvedValueOnce({
+      kind: "invalid",
+      revision: 3,
+      error: "still bad",
+    });
+    emitOpen(api);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "invalid",
+      revision: 3,
+      diskError: "still bad",
+      saveStatus: "idle",
+      lastError: null,
+    });
+  });
+
+  it("forceOverwrite sends force true from the live canvas for server-invalid and resumes sync on 200 OK", async () => {
+    const { api, controller, scene, excal } = await loadInvalidViaSse();
+    const moved = moveRect(scene, 10);
+    setLive(excal, moved);
+    api.putFile
+      .mockResolvedValueOnce({ kind: "ok", revision: 5 })
+      .mockResolvedValueOnce({ kind: "ok", revision: 6 });
+
+    controller.forceOverwrite();
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "invalid",
+      saveStatus: "saving",
+    });
+    expect(api.putFile).toHaveBeenCalledTimes(1);
+    expect(api.putFile.mock.calls[0][0]).toMatchObject({
+      baseRevision: 4,
+      force: true,
+    });
+    expect(
+      JSON.parse(api.putFile.mock.calls[0][0].serializedContent).elements[0].x,
+    ).toBe(10);
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 5,
+      diskError: null,
+      lastError: null,
+      saveStatus: "saved",
+      conflictNotice: null,
+    });
+    expect(excal.updateScene).not.toHaveBeenCalled();
+
+    emitScene(api, { status: "ok", revision: 5, content: sceneContent(10) });
+    expect(excal.updateScene).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().conflictNotice).toBeNull();
+
+    emit(controller, moved);
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS);
+    expect(api.putFile).toHaveBeenCalledTimes(1);
+
+    emit(controller, moveRect(moved, 20));
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS);
+    expect(api.putFile).toHaveBeenCalledTimes(2);
+    expect(api.putFile.mock.calls[1][0]).toMatchObject({
+      baseRevision: 5,
+      force: false,
+    });
+    expect(controller.getSnapshot()).toMatchObject({
+      revision: 6,
+      saveStatus: "saved",
+    });
+  });
+
+  it("suppresses its own SSE echo arriving before the force PUT returns 200 OK", async () => {
+    const { api, controller, scene, excal } = await loadInvalidViaSse(2);
+    setLive(excal, moveRect(scene, 10));
+    let resolvePut: (result: PutFileResult) => void = () => {};
+    api.putFile.mockImplementationOnce(
+      () =>
+        new Promise<PutFileResult>((resolve) => {
+          resolvePut = resolve;
+        }),
+    );
+
+    controller.forceOverwrite();
+    emitScene(api, { status: "ok", revision: 3, content: sceneContent(10) });
+    resolvePut({ kind: "ok", revision: 3 });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(excal.updateScene).not.toHaveBeenCalled();
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 3,
+      saveStatus: "saved",
+      conflictNotice: null,
+    });
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS * 3);
+    expect(api.putFile).toHaveBeenCalledTimes(1);
+    expect(excal.updateScene).not.toHaveBeenCalled();
+  });
+
+  it("does not flip to ready when a 200 OK lands behind a newer SSE invalid", async () => {
+    const { api, controller, scene, excal } = await loadInvalidViaSse(2);
+    setLive(excal, moveRect(scene, 10));
+    let resolvePut: (result: PutFileResult) => void = () => {};
+    api.putFile.mockImplementationOnce(
+      () =>
+        new Promise<PutFileResult>((resolve) => {
+          resolvePut = resolve;
+        }),
+    );
+
+    controller.forceOverwrite();
+    emitInvalid(api, {
+      status: "invalid",
+      revision: 4,
+      error: "newer bad",
+    });
+    resolvePut({ kind: "ok", revision: 3 });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(excal.updateScene).not.toHaveBeenCalled();
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "invalid",
+      revision: 4,
+      diskError: "newer bad",
+      saveStatus: "idle",
+      conflictNotice: null,
+    });
+  });
+
+  it("schedules a follow-up save when the canvas is edited during an in-flight force PUT", async () => {
+    const { api, controller, scene, excal } = await loadInvalidViaSse(2);
+    setLive(excal, moveRect(scene, 10));
+    let resolvePut: (result: PutFileResult) => void = () => {};
+    api.putFile
+      .mockImplementationOnce(
+        () =>
+          new Promise<PutFileResult>((resolve) => {
+            resolvePut = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({ kind: "ok", revision: 4 });
+
+    controller.forceOverwrite();
+    setLive(excal, moveRect(scene, 20));
+    resolvePut({ kind: "ok", revision: 3 });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 3,
+      saveStatus: "pending",
+    });
+    expect(api.putFile).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS);
+    expect(api.putFile).toHaveBeenCalledTimes(2);
+    expect(api.putFile.mock.calls[1][0]).toMatchObject({
+      baseRevision: 3,
+      force: false,
+    });
+    expect(
+      JSON.parse(api.putFile.mock.calls[1][0].serializedContent).elements[0].x,
+    ).toBe(20);
+    expect(controller.getSnapshot()).toMatchObject({
+      revision: 4,
+      saveStatus: "saved",
+    });
+  });
+
+  it("forceOverwrite 409 ok applies the freshest buffered scene, shows a notice, and emits no echo PUTs", async () => {
+    const { api, controller, scene, excal } = await loadInvalidViaSse(2);
+    setLive(excal, moveRect(scene, 10));
+    let resolvePut: (result: PutFileResult) => void = () => {};
+    api.putFile.mockImplementationOnce(
+      () =>
+        new Promise<PutFileResult>((resolve) => {
+          resolvePut = resolve;
+        }),
+    );
+
+    controller.forceOverwrite();
+    emitScene(api, { status: "ok", revision: 4, content: sceneContent(90) });
+    resolvePut({
+      kind: "conflict",
+      state: { status: "ok", revision: 3, content: sceneContent(50) },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(excal.updateScene).toHaveBeenCalledTimes(1);
+    expect(excal.updateScene.mock.calls[0][0].elements[0].x).toBe(90);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 4,
+      saveStatus: "idle",
+      conflictNotice: { id: 1, revision: 4 },
+    });
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS * 3);
+    expect(api.putFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("forceOverwrite 409 invalid at a newer revision stays invalid with saveStatus idle", async () => {
+    const { api, controller, scene, excal } = await loadInvalidViaSse(2);
+    setLive(excal, moveRect(scene, 10));
+    api.putFile.mockResolvedValueOnce({
+      kind: "conflict",
+      state: { status: "invalid", revision: 3, error: "worse" },
+    });
+
+    controller.forceOverwrite();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(excal.updateScene).not.toHaveBeenCalled();
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "invalid",
+      revision: 3,
+      diskError: "worse",
+      saveStatus: "idle",
+    });
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS * 3);
+    expect(api.putFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("forceOverwrite same-revision 409 resets saving to idle so a retry can succeed", async () => {
+    const { api, controller, scene, excal } = await loadInvalidViaSse(2);
+    setLive(excal, moveRect(scene, 10));
+    api.putFile
+      .mockResolvedValueOnce({
+        kind: "conflict",
+        state: { status: "invalid", revision: 2, error: "same" },
+      })
+      .mockResolvedValueOnce({ kind: "ok", revision: 3 });
+
+    controller.forceOverwrite();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "invalid",
+      revision: 2,
+      saveStatus: "idle",
+    });
+
+    controller.forceOverwrite();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.putFile).toHaveBeenCalledTimes(2);
+    expect(api.putFile.mock.calls[1][0]).toMatchObject({
+      baseRevision: 2,
+      force: true,
+    });
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 3,
+      saveStatus: "saved",
+    });
+  });
+
+  it("forceOverwrite network error stays invalid with retryable error feedback, then a retry succeeds", async () => {
+    const { api, controller, scene, excal } = await loadInvalidViaSse(2);
+    setLive(excal, moveRect(scene, 10));
+    api.putFile
+      .mockResolvedValueOnce({
+        kind: "error",
+        status: 500,
+        message: "write failed",
+      })
+      .mockResolvedValueOnce({ kind: "ok", revision: 3 });
+
+    controller.forceOverwrite();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "invalid",
+      revision: 2,
+      diskError: "bad disk",
+      saveStatus: "error",
+      lastError: "write failed",
+    });
+
+    controller.forceOverwrite();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.putFile).toHaveBeenCalledTimes(2);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 3,
+      saveStatus: "saved",
+      lastError: null,
+    });
+  });
+
+  it("forceOverwrite error flushes a valid scene buffered during the PUT", async () => {
+    const { api, controller, scene, excal } = await loadInvalidViaSse(2);
+    setLive(excal, moveRect(scene, 10));
+    let resolvePut: (result: PutFileResult) => void = () => {};
+    api.putFile.mockImplementationOnce(
+      () =>
+        new Promise<PutFileResult>((resolve) => {
+          resolvePut = resolve;
+        }),
+    );
+
+    controller.forceOverwrite();
+    emitScene(api, { status: "ok", revision: 3, content: sceneContent(70) });
+    resolvePut({ kind: "error", status: 500, message: "boom" });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(excal.updateScene).toHaveBeenCalledTimes(1);
+    expect(excal.updateScene.mock.calls[0][0].elements[0].x).toBe(70);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 3,
+      saveStatus: "idle",
+      lastError: null,
+      conflictNotice: { id: 1, revision: 3 },
+    });
+    await vi.advanceTimersByTimeAsync(DEFAULT_SAVE_DEBOUNCE_MS * 3);
+    expect(api.putFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("forceOverwrite is a no-op while ready", async () => {
+    const { api, controller, scene, excal } = await loadReady();
+    setLive(excal, moveRect(scene, 99));
+    api.putFile.mockResolvedValue({ kind: "ok", revision: 2 });
+
+    controller.forceOverwrite();
+
+    expect(api.putFile).not.toHaveBeenCalled();
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 1,
+      saveStatus: "idle",
+    });
+  });
+
+  it("forceOverwrite is a no-op while a PUT is already in flight", async () => {
+    const { api, controller, scene, excal } = await loadInvalidViaSse(2);
+    setLive(excal, moveRect(scene, 10));
+    let resolvePut: (result: PutFileResult) => void = () => {};
+    api.putFile.mockImplementationOnce(
+      () =>
+        new Promise<PutFileResult>((resolve) => {
+          resolvePut = resolve;
+        }),
+    );
+
+    controller.forceOverwrite();
+    controller.forceOverwrite();
+    expect(api.putFile).toHaveBeenCalledTimes(1);
+
+    resolvePut({ kind: "ok", revision: 3 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 3,
+      saveStatus: "saved",
+    });
+  });
+
+  it("forceOverwrite is a no-op without an attached API", async () => {
+    const api = fakeApi();
+    api.getFile.mockResolvedValue({
+      kind: "invalid",
+      revision: 1,
+      error: "bad json",
+    });
+    api.putFile.mockResolvedValue({ kind: "ok", revision: 2 });
+    const controller = new SyncController(api);
+    await controller.loadInitialData();
+
+    controller.forceOverwrite();
+
+    expect(api.putFile).not.toHaveBeenCalled();
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "invalid",
+      revision: 1,
+    });
+  });
+
+  it("preserves testDebounceMs from an initially invalid GET through force-overwrite recovery", async () => {
+    const donor = await loadReady();
+    const moved = moveRect(donor.scene, 10);
+
+    const api = fakeApi();
+    api.getFile.mockResolvedValue({
+      kind: "invalid",
+      revision: 1,
+      error: "bad json",
+      testDebounceMs: 40,
+    });
+    api.putFile
+      .mockResolvedValueOnce({ kind: "ok", revision: 2 })
+      .mockResolvedValueOnce({ kind: "ok", revision: 3 });
+    const controller = new SyncController(api);
+    const restored = await controller.loadInitialData();
+    expect(restored).toBeNull();
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "invalid",
+      revision: 1,
+      diskError: "bad json",
+    });
+
+    const excal = fakeExcalidrawAPI();
+    attachAPI(controller, excal);
+    setLive(excal, moved);
+    controller.forceOverwrite();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "ready",
+      revision: 2,
+      saveStatus: "saved",
+    });
+
+    emit(controller, moveRect(moved, 20));
+    await vi.advanceTimersByTimeAsync(39);
+    expect(api.putFile).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(api.putFile).toHaveBeenCalledTimes(2);
+    expect(api.putFile.mock.calls[1][0]).toMatchObject({
+      baseRevision: 2,
+      force: false,
     });
   });
 });

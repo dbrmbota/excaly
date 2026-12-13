@@ -54,6 +54,8 @@ export interface SyncSnapshotStore {
   getSnapshot(): SyncSnapshot;
 }
 
+type InvalidSource = "server" | "restore";
+
 type SceneInput = {
   readonly elements: readonly OrderedExcalidrawElement[];
   readonly appState: AppState;
@@ -75,6 +77,7 @@ export class SyncController implements SyncSnapshotStore {
   private debounceMs = DEFAULT_SAVE_DEBOUNCE_MS;
   private inFlightPut = false;
   private latestScene: SceneInput | null = null;
+  private invalidSource: InvalidSource | null = null;
   private bufferedRemote: {
     readonly state: OkFileState;
     readonly conflict: boolean;
@@ -119,6 +122,7 @@ export class SyncController implements SyncSnapshotStore {
     this.clearConflictNoticeTimer();
     this.inFlightPut = false;
     this.latestScene = null;
+    this.invalidSource = null;
     this.baseline = null;
     this.revision = null;
     this.clearBufferedRemote();
@@ -153,6 +157,8 @@ export class SyncController implements SyncSnapshotStore {
     const buffered = this.bufferedRemote?.state ?? null;
     this.bufferedRemote = null;
     const resultRevision = "revision" in result ? result.revision : -1;
+    const resultDebounce =
+      "testDebounceMs" in result ? result.testDebounceMs : undefined;
 
     if (buffered !== null && buffered.revision > resultRevision) {
       const restored = restoreScene(buffered.content);
@@ -160,6 +166,11 @@ export class SyncController implements SyncSnapshotStore {
         invalidRevision !== null && invalidRevision >= buffered.revision;
       this.revision = invalidWins ? invalidRevision : buffered.revision;
       if (!restored.ok) {
+        this.debounceMs =
+          buffered.testDebounceMs ?? resultDebounce ?? DEFAULT_SAVE_DEBOUNCE_MS;
+        if (!invalidWins) {
+          this.invalidSource = "restore";
+        }
         this.setSnapshot({
           phase: "invalid",
           revision: this.revision,
@@ -173,9 +184,10 @@ export class SyncController implements SyncSnapshotStore {
         restored.scene.files,
       );
       this.debounceMs =
-        buffered.testDebounceMs ??
-        (result.kind === "ok" ? result.testDebounceMs : undefined) ??
-        DEFAULT_SAVE_DEBOUNCE_MS;
+        buffered.testDebounceMs ?? resultDebounce ?? DEFAULT_SAVE_DEBOUNCE_MS;
+      if (!invalidWins) {
+        this.invalidSource = null;
+      }
       this.setSnapshot({
         phase: invalidWins ? "invalid" : "ready",
         saveStatus: "idle",
@@ -187,6 +199,7 @@ export class SyncController implements SyncSnapshotStore {
     }
 
     if (invalidRevision !== null && resultRevision <= invalidRevision) {
+      this.debounceMs = resultDebounce ?? DEFAULT_SAVE_DEBOUNCE_MS;
       return null;
     }
 
@@ -196,6 +209,8 @@ export class SyncController implements SyncSnapshotStore {
     }
     if (result.kind === "invalid") {
       this.revision = result.revision;
+      this.invalidSource = "server";
+      this.debounceMs = result.testDebounceMs ?? DEFAULT_SAVE_DEBOUNCE_MS;
       this.setSnapshot({
         phase: "invalid",
         revision: result.revision,
@@ -207,6 +222,8 @@ export class SyncController implements SyncSnapshotStore {
     this.revision = result.revision;
     const restored = restoreScene(result.content);
     if (!restored.ok) {
+      this.invalidSource = "restore";
+      this.debounceMs = result.testDebounceMs ?? DEFAULT_SAVE_DEBOUNCE_MS;
       this.setSnapshot({
         phase: "invalid",
         revision: result.revision,
@@ -220,6 +237,7 @@ export class SyncController implements SyncSnapshotStore {
       restored.scene.files,
     );
     this.debounceMs = result.testDebounceMs ?? DEFAULT_SAVE_DEBOUNCE_MS;
+    this.invalidSource = null;
     this.setSnapshot({
       phase: "ready",
       saveStatus: "idle",
@@ -265,6 +283,148 @@ export class SyncController implements SyncSnapshotStore {
     this.flushBufferedRemote();
   }
 
+  forceOverwrite(): void {
+    const api = this.excalidrawAPI;
+    const baseRevision = this.revision;
+    if (
+      this.snapshot.phase !== "invalid" ||
+      this.inFlightPut ||
+      baseRevision === null ||
+      api === null
+    ) {
+      return;
+    }
+    const generation = this.generation;
+    const scene: SceneInput = {
+      elements: api.getSceneElements(),
+      appState: api.getAppState(),
+      files: api.getFiles(),
+    };
+    const sentBaseline = extractBaseline(
+      scene.elements,
+      scene.appState,
+      scene.files,
+    );
+    const serializedContent = serializeScene(
+      scene.elements,
+      scene.appState,
+      scene.files,
+    );
+    this.inFlightPut = true;
+    this.setSnapshot({ saveStatus: "saving", lastError: null });
+    this.api
+      .putFile(
+        {
+          baseRevision,
+          force: this.invalidSource !== "restore",
+          serializedContent,
+        },
+        this.abortController?.signal,
+      )
+      .then(
+        (result) =>
+          this.applyForcePutResult(
+            generation,
+            sentBaseline,
+            serializedContent,
+            result,
+          ),
+        (error: unknown) =>
+          this.applyForcePutResult(
+            generation,
+            sentBaseline,
+            serializedContent,
+            {
+              kind: "error",
+              message: error instanceof Error ? error.message : String(error),
+            },
+          ),
+      );
+  }
+
+  private applyForcePutResult(
+    generation: number,
+    sentBaseline: SceneBaseline,
+    sentSerializedContent: string,
+    result: PutFileResult,
+  ): void {
+    if (generation !== this.generation) {
+      return;
+    }
+    this.inFlightPut = false;
+
+    if (result.kind === "conflict") {
+      this.resolveConflict(result.state);
+      return;
+    }
+    if (result.kind === "error") {
+      this.setSnapshot({ saveStatus: "error", lastError: result.message });
+      this.flushBufferedRemote();
+      return;
+    }
+
+    if (this.revision !== null && result.revision <= this.revision) {
+      if (this.snapshot.phase === "invalid") {
+        this.setSnapshot({ saveStatus: "idle" });
+      }
+      this.flushBufferedRemote();
+      return;
+    }
+
+    this.revision = result.revision;
+    this.baseline = sentBaseline;
+    this.invalidSource = null;
+
+    const api = this.excalidrawAPI;
+    const liveScene: SceneInput | null =
+      api === null
+        ? null
+        : {
+            elements: api.getSceneElements(),
+            appState: api.getAppState(),
+            files: api.getFiles(),
+          };
+    // Serialized compare also catches edits the baseline hash misses
+    // (it hashes versionNonce only, not element properties).
+    const editedDuringFlight =
+      liveScene !== null &&
+      (!isSameBaseline(
+        extractBaseline(
+          liveScene.elements,
+          liveScene.appState,
+          liveScene.files,
+        ),
+        sentBaseline,
+      ) ||
+        serializeScene(
+          liveScene.elements,
+          liveScene.appState,
+          liveScene.files,
+        ) !== sentSerializedContent);
+    if (editedDuringFlight && liveScene !== null) {
+      this.latestScene = liveScene;
+      this.setSnapshot({
+        phase: "ready",
+        revision: result.revision,
+        diskError: null,
+        lastError: null,
+        saveStatus: "pending",
+      });
+      this.scheduleSave(true);
+      return;
+    }
+
+    this.setSnapshot({
+      phase: "ready",
+      revision: result.revision,
+      diskError: null,
+      lastError: null,
+      saveStatus: "saved",
+    });
+    this.startSavedSettleTimer();
+    this.flushBufferedRemote();
+  }
+
   dismissConflictNotice(): void {
     this.clearConflictNoticeTimer();
     this.setSnapshot({ conflictNotice: null });
@@ -281,6 +441,7 @@ export class SyncController implements SyncSnapshotStore {
     this.abortController = null;
     this.inFlightPut = false;
     this.latestScene = null;
+    this.invalidSource = null;
     // Clearing the baseline stops late onChange echoes from scheduling saves.
     this.baseline = null;
     this.excalidrawAPI = null;
@@ -341,9 +502,10 @@ export class SyncController implements SyncSnapshotStore {
       this.bufferRemoteState(state);
       return;
     }
-    if (this.snapshot.phase !== "ready") {
+    if (this.snapshot.phase !== "ready" && this.snapshot.phase !== "invalid") {
       return;
     }
+    const recoveringFromInvalid = this.snapshot.phase === "invalid";
     if (this.revision !== null && state.revision <= this.revision) {
       return;
     }
@@ -352,13 +514,18 @@ export class SyncController implements SyncSnapshotStore {
       this.excalidrawAPI === null ||
       this.hasPendingEdit()
     ) {
-      this.bufferRemoteState(state);
+      this.bufferRemoteState(state, recoveringFromInvalid);
       return;
     }
-    this.applyRemoteScene(state);
+    if (this.applyRemoteScene(state) && recoveringFromInvalid) {
+      this.showConflictNotice(state.revision);
+    }
   }
 
-  private handleInvalidState(state: InvalidFileState): void {
+  private handleInvalidState(
+    state: InvalidFileState,
+    source: InvalidSource = "server",
+  ): void {
     if (
       this.snapshot.phase !== "ready" &&
       this.snapshot.phase !== "loading" &&
@@ -373,6 +540,8 @@ export class SyncController implements SyncSnapshotStore {
     ) {
       return;
     }
+    this.invalidSource = source;
+    this.latestScene = null;
     this.revision = state.revision;
     this.clearSaveTimer();
     this.clearSavedSettleTimer();
@@ -423,17 +592,21 @@ export class SyncController implements SyncSnapshotStore {
     }
     const restored = restoreScene(state.content);
     if (!restored.ok) {
-      this.handleInvalidState({
-        status: "invalid",
-        revision: state.revision,
-        error: restored.error,
-      });
+      this.handleInvalidState(
+        {
+          status: "invalid",
+          revision: state.revision,
+          error: restored.error,
+        },
+        "restore",
+      );
       return false;
     }
     this.clearSaveTimer();
     this.clearSavedSettleTimer();
     this.revision = state.revision;
     this.latestScene = null;
+    this.invalidSource = null;
     const files = restored.scene.files;
     this.applyingRemote = true;
     try {
@@ -472,13 +645,16 @@ export class SyncController implements SyncSnapshotStore {
 
   private resolveConflict(state: FileStatePayload): void {
     if (this.revision !== null && state.revision <= this.revision) {
+      if (this.snapshot.saveStatus === "saving") {
+        this.setSnapshot({ saveStatus: "idle" });
+      }
       return;
     }
     if (state.status === "invalid") {
-      this.handleInvalidState(state);
+      this.handleInvalidState(state, "server");
       return;
     }
-    if (this.snapshot.phase !== "ready") {
+    if (this.snapshot.phase !== "ready" && this.snapshot.phase !== "invalid") {
       return;
     }
     this.clearSaveTimer();
@@ -593,11 +769,14 @@ export class SyncController implements SyncSnapshotStore {
         });
       }
     } else if (result.kind === "invalid") {
-      this.handleInvalidState({
-        status: "invalid",
-        revision: result.revision,
-        error: result.error,
-      });
+      this.handleInvalidState(
+        {
+          status: "invalid",
+          revision: result.revision,
+          error: result.error,
+        },
+        "server",
+      );
     }
     if (this.resyncQueued) {
       this.resyncQueued = false;
@@ -637,11 +816,11 @@ export class SyncController implements SyncSnapshotStore {
     }
   }
 
-  private scheduleSave(): void {
+  private scheduleSave(force = false): void {
     this.clearSaveTimer();
     const generation = this.generation;
     this.debounceTimer = setTimeout(
-      () => this.flush(generation),
+      () => this.flush(generation, force),
       this.debounceMs,
     );
   }
@@ -654,6 +833,9 @@ export class SyncController implements SyncSnapshotStore {
   }
 
   private hasPendingEdit(): boolean {
+    if (this.snapshot.phase !== "ready") {
+      return false;
+    }
     if (this.latestScene === null || this.baseline === null) {
       return false;
     }
@@ -664,7 +846,7 @@ export class SyncController implements SyncSnapshotStore {
     );
   }
 
-  private flush(generation: number): void {
+  private flush(generation: number, force = false): void {
     this.debounceTimer = null;
     const scene = this.latestScene;
     const baseline = this.baseline;
@@ -684,7 +866,7 @@ export class SyncController implements SyncSnapshotStore {
       scene.appState,
       scene.files,
     );
-    if (isSameBaseline(sentBaseline, baseline)) {
+    if (!force && isSameBaseline(sentBaseline, baseline)) {
       this.setSnapshot({ saveStatus: "idle" });
       return;
     }

@@ -8,7 +8,7 @@ import {
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Plugin } from "vite";
-import { EXCALIDRAW_ASSET_PATH } from "./src/excalidrawAssets";
+import { EXCALIDRAW_ASSET_PATH } from "./src/excalidrawAssets.js";
 
 const fontRoutePrefix = `${EXCALIDRAW_ASSET_PATH}fonts/`;
 
