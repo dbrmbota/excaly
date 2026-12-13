@@ -16,6 +16,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          check-latest: true
       - uses: extractions/setup-just@v4
         with:
           just-version: "1"
@@ -57,6 +58,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          check-latest: true
       - uses: extractions/setup-just@v4
         with:
           just-version: "1"
@@ -94,6 +96,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          check-latest: true
       - uses: pnpm/action-setup@v6
         with:
           package_json_file: web/package.json
