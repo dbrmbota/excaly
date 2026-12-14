@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ type simTab struct {
 	client *http.Client
 	reader *bufio.Reader
 	cancel context.CancelFunc
+	wg     sync.WaitGroup
 }
 
 func connectSimTab(t *testing.T, srv *server.Server) *simTab {
@@ -67,7 +69,14 @@ func connectSimTab(t *testing.T, srv *server.Server) *simTab {
 
 func (tab *simTab) serve(t *testing.T, handle func(tab *simTab, requestID string)) {
 	t.Helper()
+	tab.wg.Add(1)
+	// Handlers outlive the render call that triggered them; join them before the test ends.
+	t.Cleanup(func() {
+		tab.cancel()
+		tab.wg.Wait()
+	})
 	go func() {
+		defer tab.wg.Done()
 		var event string
 		for {
 			line, err := tab.reader.ReadString('\n')
@@ -83,7 +92,11 @@ func (tab *simTab) serve(t *testing.T, handle func(tab *simTab, requestID string
 					RequestID string `json:"requestId"`
 				}
 				if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &body) == nil {
-					go handle(tab, body.RequestID)
+					tab.wg.Add(1)
+					go func() {
+						defer tab.wg.Done()
+						handle(tab, body.RequestID)
+					}()
 				}
 			case line == "":
 				event = ""
@@ -109,7 +122,7 @@ func (tab *simTab) input(t *testing.T, id string) []byte {
 
 func (tab *simTab) post(t *testing.T, id, contentType, width, height string, body []byte) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, tab.srv.URL()+"api/render/"+id+"/result", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, tab.srv.URL()+"api/render/"+id+"/result", bytes.NewReader(body))
 	if err != nil {
 		t.Errorf("new request: %v", err)
 		return

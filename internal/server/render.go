@@ -8,6 +8,7 @@ import (
 	"math"
 	"mime"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -229,6 +230,11 @@ func (s *Server) readRenderImage(w http.ResponseWriter, r *http.Request, job *re
 	if err != nil {
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			return http.StatusRequestEntityTooLarge, renderResult{}, "image too large"
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			// The read deadline equals the job deadline; settle as timeout here so the wait timer cannot lose the race to invalid_result.
+			s.render.finish(job, renderResult{err: errRenderTimeout})
+			return http.StatusGone, renderResult{}, renderGoneMessage
 		}
 		return http.StatusBadRequest, renderResult{}, "incomplete image body"
 	}
