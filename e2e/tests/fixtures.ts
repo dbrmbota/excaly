@@ -1,13 +1,20 @@
 import type { ChildProcess } from "node:child_process";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
-import { access, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import type { BrowserContext } from "@playwright/test";
 import { test as base, expect } from "@playwright/test";
+import {
+  assertExecutable,
+  buildChildEnv,
+  createWorkspace,
+  type RunOptions,
+  type RunResult,
+  resolveBinaryPath,
+  terminateProcess,
+  type Workspace,
+  type WorkspaceOptions,
+} from "./workspace";
 
+export type { RunOptions, RunResult, Workspace, WorkspaceOptions };
 export { expect };
 
 export interface StartExcalyOptions {
@@ -20,34 +27,20 @@ export interface ExcalyInstance {
   readonly baseURL: string;
   readonly filePath: string;
   readonly dir: string;
+  readonly cacheDir: string;
+  readonly tempDir: string;
   writeDiskAtomic(content: string): Promise<void>;
+  run(args: readonly string[], options?: RunOptions): Promise<RunResult>;
   stop(): Promise<void>;
 }
 
 interface Launched {
-  readonly instance: ExcalyInstance;
   stop(): Promise<void>;
   stderrText(): string;
 }
 
 const AUTH_URL_PATTERN =
   /^http:\/\/127\.0\.0\.1:(\d+)\/\?token=[A-Za-z0-9_-]+$/;
-
-function resolveBinaryPath(): string {
-  return (
-    process.env.EXCALY_BIN ?? path.resolve(import.meta.dirname, "../../excaly")
-  );
-}
-
-async function assertExecutable(binaryPath: string): Promise<void> {
-  try {
-    await access(binaryPath, fsConstants.X_OK);
-  } catch {
-    throw new Error(
-      `excaly binary is not executable at ${binaryPath}; run \`just build\` or set EXCALY_BIN`,
-    );
-  }
-}
 
 async function waitForAuthURL(
   child: ChildProcess,
@@ -85,86 +78,98 @@ async function waitForAuthURL(
         ),
       );
     };
+    const onError = (err: Error): void => {
+      cleanup();
+      reject(
+        new Error(
+          `excaly spawn error (${err.message}); stderr: ${stderrText()}`,
+        ),
+      );
+    };
     const cleanup = (): void => {
       clearTimeout(timer);
       child.stdout?.off("data", onData);
       child.off("exit", onExit);
+      child.off("error", onError);
     };
     child.stdout?.on("data", onData);
     child.once("exit", onExit);
+    child.once("error", onError);
   });
 }
 
 async function launch(
   context: BrowserContext,
+  createWs: (opts?: WorkspaceOptions) => Promise<Workspace>,
+  registerCleanup: (entry: Launched) => void,
   opts: StartExcalyOptions = {},
-): Promise<Launched> {
+): Promise<ExcalyInstance> {
   const binaryPath = resolveBinaryPath();
   await assertExecutable(binaryPath);
-  const dir = await mkdtemp(path.join(os.tmpdir(), "excaly-e2e-"));
-  const filePath = path.join(dir, "scene.excalidraw");
-  if (opts.initialContent !== undefined) {
-    await writeFile(filePath, opts.initialContent, "utf8");
-  }
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  if (opts.debounceMs === undefined) {
-    delete env.EXCALY_TEST_SAVE_DEBOUNCE_MS;
-  } else {
-    env.EXCALY_TEST_SAVE_DEBOUNCE_MS = String(opts.debounceMs);
-  }
-  env.EXCALY_CACHE_DIR = path.join(dir, ".cache");
+  const ws = await createWs({ initialContent: opts.initialContent });
+  const env = buildChildEnv({
+    cacheDir: ws.cacheDir,
+    tempDir: ws.tempDir,
+    debounceMs: opts.debounceMs,
+  });
   const child = spawn(
     binaryPath,
-    ["open", filePath, "--no-open", "--port", "0"],
+    ["open", ws.filePath, "--no-open", "--port", "0"],
     { env, stdio: ["ignore", "pipe", "pipe"] },
   );
   let stderr = "";
   child.stderr?.on("data", (chunk: Buffer) => {
     stderr += chunk.toString("utf8");
   });
-  const exited = new Promise<number | null>((resolve) => {
-    child.once("exit", (code) => resolve(code));
+  const exited = new Promise<void>((resolve) => {
+    child.once("exit", () => resolve());
+    child.once("error", () => resolve());
   });
-  let stopped = false;
-  const stop = async (): Promise<void> => {
-    if (stopped) {
-      return;
+  let stopPromise: Promise<void> | null = null;
+  const stop = (): Promise<void> => {
+    if (stopPromise !== null) {
+      return stopPromise;
     }
-    stopped = true;
-    if (child.exitCode === null) {
-      child.kill("SIGTERM");
-      const graceful = await Promise.race([
-        exited.then(() => true),
-        new Promise<boolean>((resolve) =>
-          setTimeout(() => resolve(false), 5_000),
-        ),
-      ]);
-      if (!graceful) {
-        child.kill("SIGKILL");
-        await exited;
+    stopPromise = (async () => {
+      const errors: unknown[] = [];
+      try {
+        await terminateProcess(child, exited, 5_000);
+      } catch (err: unknown) {
+        errors.push(err);
       }
-    }
-    await rm(dir, { recursive: true, force: true });
+      try {
+        await ws.close();
+      } catch (err: unknown) {
+        errors.push(err);
+      }
+      if (errors.length === 1) {
+        throw errors[0];
+      }
+      if (errors.length > 1) {
+        throw new AggregateError(errors, "failed to stop excaly");
+      }
+    })();
+    return stopPromise;
   };
+  registerCleanup({ stop, stderrText: () => stderr });
+
   try {
     const authURL = await waitForAuthURL(child, () => stderr);
     await context.grantPermissions(["clipboard-read", "clipboard-write"], {
       origin: new URL(authURL).origin,
     });
     const baseURL = authURL.slice(0, authURL.indexOf("?"));
-    const instance: ExcalyInstance = {
+    return {
       authURL,
       baseURL,
-      filePath,
-      dir,
-      async writeDiskAtomic(content: string): Promise<void> {
-        const tmpPath = path.join(dir, `.excaly-tmp-e2e-${randomUUID()}`);
-        await writeFile(tmpPath, content, "utf8");
-        await rename(tmpPath, filePath);
-      },
+      filePath: ws.filePath,
+      dir: ws.dir,
+      cacheDir: ws.cacheDir,
+      tempDir: ws.tempDir,
+      writeDiskAtomic: ws.writeDiskAtomic,
+      run: ws.run,
       stop,
     };
-    return { instance, stop, stderrText: () => stderr };
   } catch (error) {
     await stop();
     throw error;
@@ -172,29 +177,113 @@ async function launch(
 }
 
 interface ExcalyFixtures {
+  createWorkspace: (opts?: WorkspaceOptions) => Promise<Workspace>;
   startExcaly: (opts?: StartExcalyOptions) => Promise<ExcalyInstance>;
 }
 
+function throwCleanupError(
+  useFailed: boolean,
+  useError: unknown,
+  cleanupErrors: unknown[],
+  message: string,
+): void {
+  if (useFailed) {
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError([useError, ...cleanupErrors], message);
+    }
+    throw useError;
+  }
+  if (cleanupErrors.length === 1) {
+    throw cleanupErrors[0];
+  }
+  if (cleanupErrors.length > 1) {
+    throw new AggregateError(cleanupErrors, message);
+  }
+}
+
 export const test = base.extend<ExcalyFixtures>({
-  startExcaly: async ({ context }, use, testInfo) => {
+  // Playwright inspects fixture parameter destructuring at runtime; {} is required when no fixtures are requested.
+  // biome-ignore lint/correctness/noEmptyPattern: Playwright fixture signature requires an object destructuring pattern
+  createWorkspace: async ({}, use) => {
+    const workspaces: Workspace[] = [];
+    const factory = async (opts?: WorkspaceOptions): Promise<Workspace> => {
+      const ws = await createWorkspace(opts);
+      workspaces.push(ws);
+      return ws;
+    };
+    let useFailed = false;
+    let useError: unknown;
+    try {
+      await use(factory);
+    } catch (err: unknown) {
+      useFailed = true;
+      useError = err;
+    }
+    const cleanupErrors: unknown[] = [];
+    for (const ws of [...workspaces].reverse()) {
+      try {
+        await ws.close();
+      } catch (err: unknown) {
+        cleanupErrors.push(err);
+      }
+    }
+    throwCleanupError(
+      useFailed,
+      useError,
+      cleanupErrors,
+      "failed to clean up workspaces",
+    );
+  },
+  startExcaly: async (
+    { context, createWorkspace: createWs },
+    use,
+    testInfo,
+  ) => {
     const launched: Launched[] = [];
     const start = async (
       opts?: StartExcalyOptions,
     ): Promise<ExcalyInstance> => {
-      const entry = await launch(context, opts);
-      launched.push(entry);
-      return entry.instance;
+      return launch(
+        context,
+        createWs,
+        (entry) => {
+          launched.push(entry);
+        },
+        opts,
+      );
     };
-    await use(start);
+    let useFailed = false;
+    let useError: unknown;
+    try {
+      await use(start);
+    } catch (err: unknown) {
+      useFailed = true;
+      useError = err;
+    }
+    const cleanupErrors: unknown[] = [];
+    const failed = useFailed || testInfo.status !== testInfo.expectedStatus;
     for (const entry of [...launched].reverse()) {
-      const failed = testInfo.status !== testInfo.expectedStatus;
-      await entry.stop();
+      try {
+        await entry.stop();
+      } catch (err: unknown) {
+        cleanupErrors.push(err);
+      }
       if (failed) {
-        await testInfo.attach("excaly-stderr", {
-          body: entry.stderrText(),
-          contentType: "text/plain",
-        });
+        try {
+          await testInfo.attach("excaly-stderr", {
+            body: entry.stderrText(),
+            contentType: "text/plain",
+          });
+        } catch (err: unknown) {
+          cleanupErrors.push(err);
+        }
       }
     }
+    throwCleanupError(
+      useFailed,
+      useError,
+      cleanupErrors,
+      "failed to clean up excaly instances",
+    );
   },
 });
