@@ -22,7 +22,8 @@ func NewRootCmd(info BuildInfo) *cobra.Command {
 }
 
 // Execute runs the excaly root command with the given build metadata. Cobra prints
-// any returned error, so callers must not print it again.
+// returned errors, except verify findings already written to stdout, so callers must
+// not print them again. Use ExitCode for the process status.
 func Execute(info BuildInfo) error {
 	return ExecuteContext(context.Background(), info)
 }
@@ -38,7 +39,7 @@ func newRootCmd(info BuildInfo, deps openDeps) *cobra.Command {
 		Short:        "Edit .excalidraw files in your browser, in sync with disk",
 		SilenceUsage: true,
 	}
-	root.AddCommand(newVersionCmd(info), newOpenCmd(deps), newCloseCmd(deps), newInspectCmd(deps))
+	root.AddCommand(newVersionCmd(info), newOpenCmd(deps), newCloseCmd(deps), newInspectCmd(deps), newVerifyCmd())
 	return root
 }
 

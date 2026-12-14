@@ -24,7 +24,7 @@ func main() {
 	}()
 	err := cli.ExecuteContext(ctx, cli.BuildInfo{Version: version, Commit: commit, Date: date})
 	stop()
-	if err != nil {
-		os.Exit(1)
+	if code := cli.ExitCode(err); code != 0 {
+		os.Exit(code)
 	}
 }

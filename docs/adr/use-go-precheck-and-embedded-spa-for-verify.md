@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Superseded by [use-go-precheck-for-verify.md](use-go-precheck-for-verify.md)
 
 ## Context
 
