@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dbrmbota/excaly/internal/render"
 	"github.com/dbrmbota/excaly/internal/server"
 	"github.com/dbrmbota/excaly/internal/session"
 )
@@ -438,38 +440,278 @@ func TestRenderRejectsMalformedSceneBeforeAnyRequest(t *testing.T) {
 	}
 }
 
-func TestRenderNoTabCasesAdviseOpenAndKeepPriorOutput(t *testing.T) {
+type fakeRenderExecutor struct {
+	mu    sync.Mutex
+	calls []render.Input
+	run   func(context.Context, render.Input) (render.Image, error)
+}
+
+func (f *fakeRenderExecutor) Execute(ctx context.Context, in render.Input) (render.Image, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, in)
+	f.mu.Unlock()
+	return f.run(ctx, in)
+}
+
+func (f *fakeRenderExecutor) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+func TestRenderHelpDescribesLiveAndHeadlessFallback(t *testing.T) {
+	stdout, _, err := executeCLISync(t, openTestDeps(&fakeBrowser{}), "render", "--help")
+	if err != nil {
+		t.Fatalf("render --help: %v", err)
+	}
+	for _, want := range []string{"excaly open", "headless", "Chrome", "Chromium", "EXCALY_BROWSER"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("help missing %q", want)
+		}
+	}
+}
+
+func TestRenderFallbackUsedOnMissingStaleAndZeroTabSession(t *testing.T) {
+	setupScenario := func(t *testing.T, label string) (string, *session.Registry, string, *server.Server) {
+		t.Helper()
+		isolateCacheDir(t)
+		scene := writeInspectScene(t, renderSceneB)
+		reg, canonical, descPath := descriptorPathForScene(t, scene)
+		switch label {
+		case "no session":
+			return scene, reg, descPath, nil
+		case "stale session":
+			dead := deadAddrCLI(t)
+			writeDescriptorCLI(t, reg, canonical, session.Descriptor{
+				Version: 1, PID: os.Getpid(), FilePath: canonical,
+				Addr: dead, URL: "http://" + dead + "/", Token: "dead", StartedAt: time.Now().UTC(),
+			})
+			return scene, reg, descPath, nil
+		case "zero tabs":
+			srv, _ := startRealServerForInspect(t, scene)
+			return scene, reg, descPath, srv
+		default:
+			t.Fatalf("unknown scenario %q", label)
+			return "", nil, "", nil
+		}
+	}
+
+	for _, label := range []string{"no session", "stale session", "zero tabs"} {
+		t.Run(label+" success", func(t *testing.T) {
+			scene, reg, descPath, srv := setupScenario(t, label)
+			output := filepath.Join(filepath.Dir(scene), "o.png")
+			if err := os.WriteFile(output, []byte("prior"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			fb := &fakeRenderExecutor{
+				run: func(ctx context.Context, in render.Input) (render.Image, error) {
+					if _, ok := ctx.Deadline(); !ok {
+						t.Error("fallback missing context deadline")
+					}
+					return render.Image{Bytes: []byte("headless-png"), Format: render.FormatPNG, Width: 320, Height: 240}, nil
+				},
+			}
+			deps := openTestDeps(&fakeBrowser{})
+			deps.renderFallback = fb
+
+			stdout, stderr, err := executeCLISync(t, deps, "render", scene, "-o", output, "--json")
+			if err != nil {
+				t.Fatalf("render: %v (stderr=%q)", err, stderr)
+			}
+			if stderr != "" {
+				t.Errorf("stderr = %q, want empty", stderr)
+			}
+			wantJSON := `{"path":"` + output + `","format":"png","width":320,"height":240}` + "\n"
+			if stdout != wantJSON {
+				t.Errorf("stdout = %q, want %q", stdout, wantJSON)
+			}
+			if got := readOutput(t, output); got != "headless-png" {
+				t.Errorf("output = %q, want headless-png", got)
+			}
+			if fb.callCount() != 1 {
+				t.Errorf("fallback calls = %d, want 1", fb.callCount())
+			}
+			switch label {
+			case "no session":
+				requireAbsent(t, descPath)
+			case "zero tabs":
+				desc, health, lookupErr := reg.Lookup(t.Context(), scene)
+				if lookupErr != nil || desc.Addr != srv.Addr() || health.Tabs != 0 {
+					t.Errorf("zero-tab session altered: desc=%+v health=%+v err=%v", desc, health, lookupErr)
+				}
+			}
+		})
+
+		t.Run(label+" failure keeps prior output", func(t *testing.T) {
+			scene, reg, _, srv := setupScenario(t, label)
+			output := filepath.Join(filepath.Dir(scene), "o.png")
+			if err := os.WriteFile(output, []byte("prior"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			fb := &fakeRenderExecutor{
+				run: func(context.Context, render.Input) (render.Image, error) {
+					return render.Image{}, errors.New("headless failed")
+				},
+			}
+			deps := openTestDeps(&fakeBrowser{})
+			deps.renderFallback = fb
+
+			stdout, stderr, err := executeCLISync(t, deps, "render", scene, "-o", output, "--json")
+			requireRenderFailure(t, stdout, stderr, err)
+			if !strings.Contains(stderr, "headless failed") {
+				t.Errorf("stderr = %q, want headless failed", stderr)
+			}
+			if got := readOutput(t, output); got != "prior" {
+				t.Errorf("output = %q, want prior", got)
+			}
+			if label == "zero tabs" {
+				desc, health, lookupErr := reg.Lookup(t.Context(), scene)
+				if lookupErr != nil || desc.Addr != srv.Addr() || health.Tabs != 0 {
+					t.Errorf("zero-tab session altered: desc=%+v health=%+v err=%v", desc, health, lookupErr)
+				}
+			}
+		})
+	}
+}
+
+func TestRenderFallbackTriggeredOnExplicit409NoTab(t *testing.T) {
+	isolateCacheDir(t)
+	scene := writeInspectScene(t, renderSceneB)
+	reg, canonical, _ := descriptorPathForScene(t, scene)
+
+	const token = "tok-409"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/health":
+			_, _ = w.Write([]byte(`{"pid":1,"tabs":1}`))
+		case "/api/control/render":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"code":"no_tab","error":"no open browser tab"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(ts.Close)
+	addr := strings.TrimPrefix(ts.URL, "http://")
+	writeDescriptorCLI(t, reg, canonical, session.Descriptor{
+		Version: 1, PID: os.Getpid(), FilePath: canonical,
+		Addr: addr, URL: ts.URL + "/", Token: token, StartedAt: time.Now().UTC(),
+	})
+
+	fb := &fakeRenderExecutor{
+		run: func(context.Context, render.Input) (render.Image, error) {
+			return render.Image{Bytes: []byte("from-fallback"), Format: render.FormatPNG, Width: 10, Height: 10}, nil
+		},
+	}
+	deps := openTestDeps(&fakeBrowser{})
+	deps.renderFallback = fb
+	output := filepath.Join(filepath.Dir(scene), "o.png")
+
+	_, stderr, err := executeCLISync(t, deps, "render", scene, "-o", output)
+	if err != nil {
+		t.Fatalf("render: %v (stderr=%q)", err, stderr)
+	}
+	if fb.callCount() != 1 {
+		t.Errorf("fallback calls = %d, want 1", fb.callCount())
+	}
+	if got := readOutput(t, output); got != "from-fallback" {
+		t.Errorf("output = %q, want from-fallback", got)
+	}
+}
+
+func TestRenderLiveSuccessAndErrorsNeverInvokeFallback(t *testing.T) {
+	t.Run("live success skips fallback", func(t *testing.T) {
+		env := newRenderEnv(t, renderSceneB)
+		fb := &fakeRenderExecutor{
+			run: func(context.Context, render.Input) (render.Image, error) {
+				t.Error("fallback should not run on live success")
+				return render.Image{}, nil
+			},
+		}
+		env.deps.renderFallback = fb
+		env.tab.serve(t, func(tab *simTab, id string) {
+			tab.postPNG(t, id, []byte("live-png"))
+		})
+		_, _, err := env.run(t, "-o", env.out("live.png"))
+		if err != nil {
+			t.Fatalf("render: %v", err)
+		}
+		if fb.callCount() != 0 {
+			t.Errorf("fallback calls = %d, want 0", fb.callCount())
+		}
+	})
+
+	t.Run("live export_failed and busy skip fallback", func(t *testing.T) {
+		env := newRenderEnv(t, renderSceneB)
+		fb := &fakeRenderExecutor{
+			run: func(context.Context, render.Input) (render.Image, error) {
+				t.Error("fallback should not run on live error")
+				return render.Image{}, nil
+			},
+		}
+		env.deps.renderFallback = fb
+		held := make(chan string, 1)
+		release := make(chan struct{})
+		env.tab.serve(t, func(tab *simTab, id string) {
+			select {
+			case held <- id:
+				<-release
+				tab.postFailure(t, id, "frame missing")
+			default:
+			}
+		})
+
+		firstDone := make(chan error, 1)
+		go func() {
+			_, _, err := env.run(t, "-o", env.out("a.png"))
+			firstDone <- err
+		}()
+		<-held
+
+		stdout, stderr, err := env.run(t, "-o", env.out("b.png"))
+		requireRenderFailure(t, stdout, stderr, err)
+		if !strings.Contains(stderr, "already in progress") {
+			t.Errorf("stderr = %q, want busy", stderr)
+		}
+		close(release)
+		if firstErr := <-firstDone; firstErr == nil || !strings.Contains(firstErr.Error(), "frame missing") {
+			t.Errorf("firstErr = %v, want export failure", firstErr)
+		}
+		if fb.callCount() != 0 {
+			t.Errorf("fallback calls = %d, want 0", fb.callCount())
+		}
+	})
+}
+
+func TestRenderDefaultHeadlessFallbackInvalidOverrideAndWarningSink(t *testing.T) {
 	isolateCacheDir(t)
 	scene := writeInspectScene(t, renderSceneB)
 	output := filepath.Join(filepath.Dir(scene), "o.png")
 	if err := os.WriteFile(output, []byte("prior"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+
+	t.Setenv("EXCALY_BROWSER", filepath.Join(t.TempDir(), "missing-browser"))
 	deps := openTestDeps(&fakeBrowser{})
-	check := func(label string) {
-		t.Helper()
-		stdout, stderr, err := executeCLISync(t, deps, "render", scene, "-o", output)
-		requireRenderFailure(t, stdout, stderr, err)
-		if want := "excaly open " + scene; !strings.Contains(stderr, want) {
-			t.Errorf("%s: stderr = %q, want %q", label, stderr, want)
-		}
-		if got := readOutput(t, output); got != "prior" {
-			t.Errorf("%s: output = %q, want prior", label, got)
-		}
+	stdout, stderr, err := executeCLISync(t, deps, "render", scene, "-o", output, "--json")
+	requireRenderFailure(t, stdout, stderr, err)
+	if !strings.Contains(stderr, "EXCALY_BROWSER") {
+		t.Errorf("stderr = %q, want EXCALY_BROWSER", stderr)
+	}
+	if got := readOutput(t, output); got != "prior" {
+		t.Errorf("output = %q, want prior", got)
 	}
 
-	check("no session")
-
-	reg, canonical, _ := descriptorPathForScene(t, scene)
-	dead := deadAddrCLI(t)
-	writeDescriptorCLI(t, reg, canonical, session.Descriptor{
-		Version: 1, PID: os.Getpid(), FilePath: canonical,
-		Addr: dead, URL: "http://" + dead + "/", Token: "dead", StartedAt: time.Now().UTC(),
-	})
-	check("stale session")
-
-	startRealServerForInspect(t, scene)
-	check("zero tabs")
+	root := newRootCmd(BuildInfo{}, deps)
+	var errBuf bytes.Buffer
+	root.SetErr(&errBuf)
+	writeRenderWarning(root, errors.New("remove profile: permission denied"))
+	if got := errBuf.String(); got != "Warning: remove profile: permission denied\n" {
+		t.Errorf("warning = %q", got)
+	}
 }
 
 func TestRenderBusyReportsOverlapAndFirstStillCompletes(t *testing.T) {

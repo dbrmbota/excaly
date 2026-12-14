@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import type { Plugin } from "vite";
@@ -21,6 +22,8 @@ function preserveGitkeep(): Plugin {
   };
 }
 
+const rootDir = dirname(fileURLToPath(import.meta.url));
+
 export default defineConfig({
   plugins: [react(), tailwindcss(), preserveGitkeep(), excalidrawFontsPlugin()],
   resolve: {
@@ -29,6 +32,12 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    rolldownOptions: {
+      input: {
+        main: resolve(rootDir, "index.html"),
+        render: resolve(rootDir, "render.html"),
+      },
+    },
   },
   server: {
     host: "127.0.0.1",

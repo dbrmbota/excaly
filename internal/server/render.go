@@ -71,10 +71,7 @@ func (s *Server) handleControlRender(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, renderInvalidBodyMessage)
 		return
 	}
-	contentType := contentTypePNG
-	if req.Options.Format == "svg" {
-		contentType = contentTypeSVG
-	}
+	contentType, _ := renderContentType(req.Options.Format)
 	deadline := time.Now().Add(time.Duration(*req.TimeoutMs) * time.Millisecond)
 
 	job, err := s.render.enqueue(payload, contentType, deadline)
@@ -153,12 +150,18 @@ func slicesContainsEmpty(ids []string) bool {
 	return false
 }
 
-func (s *Server) handleRenderInput(w http.ResponseWriter, r *http.Request) {
-	payload, ok := s.render.input(r.PathValue("id"))
-	if !ok {
-		writeError(w, http.StatusGone, renderGoneMessage)
-		return
+func renderContentType(format string) (string, bool) {
+	switch format {
+	case "png":
+		return contentTypePNG, true
+	case "svg":
+		return contentTypeSVG, true
+	default:
+		return "", false
 	}
+}
+
+func writeRenderInput(w http.ResponseWriter, payload []byte) {
 	header := w.Header()
 	header.Set("Content-Type", "application/json; charset=utf-8")
 	header.Set("Content-Length", strconv.Itoa(len(payload)))
@@ -168,14 +171,31 @@ func (s *Server) handleRenderInput(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(payload)
 }
 
+func writeRenderNoContent(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleRenderInput(w http.ResponseWriter, r *http.Request) {
+	payload, ok := s.render.input(r.PathValue("id"))
+	if !ok {
+		writeError(w, http.StatusGone, renderGoneMessage)
+		return
+	}
+	writeRenderInput(w, payload)
+}
+
 func (s *Server) handleRenderResult(w http.ResponseWriter, r *http.Request) {
 	job, ok := s.render.reserveResult(r.PathValue("id"))
 	if !ok {
 		writeError(w, http.StatusGone, renderGoneMessage)
 		return
 	}
-	stop := bindReadToJob(w, job)
-	status, res, msg := s.readRenderResult(w, r, job)
+	stop := bindReadDeadline(w, job.deadline, job.done)
+	status, res, msg := decodeRenderResult(w, r, job.contentType, s.renderLimit(), func() {
+		s.render.finish(job, renderResult{err: errRenderTimeout})
+	})
 	stop()
 	if msg != "" {
 		if s.render.finish(job, renderResult{err: &renderError{Code: "invalid_result", Message: renderInvalidResultMessage + ": " + msg}}) {
@@ -189,20 +209,24 @@ func (s *Server) handleRenderResult(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusGone, renderGoneMessage)
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusNoContent)
+	writeRenderNoContent(w)
 }
 
-func (s *Server) readRenderResult(w http.ResponseWriter, r *http.Request, job *renderJob) (int, renderResult, string) {
+func decodeRenderResult(
+	w http.ResponseWriter,
+	r *http.Request,
+	wantContentType string,
+	maxImageBytes int64,
+	onTimeout func(),
+) (int, renderResult, string) {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	switch {
 	case err == nil && mediaType == "application/json":
 		return readRenderFailure(w, r)
-	case err == nil && mediaType == job.contentType:
-		return s.readRenderImage(w, r, job)
+	case err == nil && mediaType == wantContentType:
+		return readRenderImage(w, r, wantContentType, maxImageBytes, onTimeout)
 	default:
-		return http.StatusUnsupportedMediaType, renderResult{}, "content type must be " + job.contentType + " or application/json"
+		return http.StatusUnsupportedMediaType, renderResult{}, "content type must be " + wantContentType + " or application/json"
 	}
 }
 
@@ -220,12 +244,18 @@ func readRenderFailure(w http.ResponseWriter, r *http.Request) (int, renderResul
 	return 0, renderResult{err: &renderError{Code: "export_failed", Message: body.Error}}, ""
 }
 
-func (s *Server) readRenderImage(w http.ResponseWriter, r *http.Request, job *renderJob) (int, renderResult, string) {
+func readRenderImage(
+	w http.ResponseWriter,
+	r *http.Request,
+	wantContentType string,
+	maxImageBytes int64,
+	onTimeout func(),
+) (int, renderResult, string) {
 	width, height := r.Header.Get(headerRenderWidth), r.Header.Get(headerRenderHeight)
 	if !positiveNumber(width) || !positiveNumber(height) {
 		return http.StatusBadRequest, renderResult{}, headerRenderWidth + " and " + headerRenderHeight + " must be positive numbers"
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, s.renderLimit())
+	r.Body = http.MaxBytesReader(w, r.Body, maxImageBytes)
 	data, err := io.ReadAll(r.Body)
 	if err != nil {
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
@@ -233,7 +263,9 @@ func (s *Server) readRenderImage(w http.ResponseWriter, r *http.Request, job *re
 		}
 		if errors.Is(err, os.ErrDeadlineExceeded) {
 			// The read deadline equals the job deadline; settle as timeout here so the wait timer cannot lose the race to invalid_result.
-			s.render.finish(job, renderResult{err: errRenderTimeout})
+			if onTimeout != nil {
+				onTimeout()
+			}
 			return http.StatusGone, renderResult{}, renderGoneMessage
 		}
 		return http.StatusBadRequest, renderResult{}, "incomplete image body"
@@ -241,7 +273,7 @@ func (s *Server) readRenderImage(w http.ResponseWriter, r *http.Request, job *re
 	if len(data) == 0 {
 		return http.StatusBadRequest, renderResult{}, "image body is empty"
 	}
-	return 0, renderResult{image: renderImage{ContentType: job.contentType, Width: width, Height: height, Data: data}}, ""
+	return 0, renderResult{image: renderImage{ContentType: wantContentType, Width: width, Height: height, Data: data}}, ""
 }
 
 func positiveNumber(s string) bool {
@@ -249,15 +281,17 @@ func positiveNumber(s string) bool {
 	return err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0
 }
 
-// bindReadToJob bounds the upload by the job deadline and aborts it once the job is retired.
-func bindReadToJob(w http.ResponseWriter, job *renderJob) (stop func()) {
+// bindReadDeadline bounds the upload by deadline and aborts it once done closes.
+func bindReadDeadline(w http.ResponseWriter, deadline time.Time, done <-chan struct{}) (stop func()) {
 	rc := http.NewResponseController(w)
-	_ = rc.SetReadDeadline(job.deadline)
+	if !deadline.IsZero() {
+		_ = rc.SetReadDeadline(deadline)
+	}
 	quit, exited := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(exited)
 		select {
-		case <-job.done:
+		case <-done:
 			_ = rc.SetReadDeadline(time.Now())
 		case <-quit:
 		}
@@ -267,7 +301,9 @@ func bindReadToJob(w http.ResponseWriter, job *renderJob) (stop func()) {
 		once.Do(func() {
 			close(quit)
 			<-exited
-			_ = rc.SetReadDeadline(time.Time{})
+			if !deadline.IsZero() {
+				_ = rc.SetReadDeadline(time.Time{})
+			}
 		})
 	}
 }

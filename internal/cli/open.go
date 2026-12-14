@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/dbrmbota/excaly/internal/browser"
+	"github.com/dbrmbota/excaly/internal/render"
 	"github.com/dbrmbota/excaly/internal/server"
 	"github.com/dbrmbota/excaly/internal/session"
 	filesync "github.com/dbrmbota/excaly/internal/sync"
@@ -31,6 +32,7 @@ type openDeps struct {
 	launchDetached  launchDetachedFunc
 	closeChildOut   func() error
 	detachTimeout   time.Duration
+	renderFallback  render.Executor
 }
 
 func (d openDeps) registry() (*session.Registry, error) {

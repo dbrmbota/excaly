@@ -80,19 +80,28 @@ func originCheck(origin string) func(http.Handler) http.Handler {
 	}
 }
 
+func setSessionCookie(w http.ResponseWriter, value string) {
+	http.SetCookie(w, &http.Cookie{ //nolint:gosec // G124: loopback is plain HTTP; Secure would stop the browser storing the cookie
+		Name:     SessionCookieName,
+		Value:    value,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+func validSessionCookie(r *http.Request, expected string) bool {
+	cookie, err := r.Cookie(SessionCookieName)
+	return err == nil && subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(expected)) == 1
+}
+
 func authGate(token string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodGet && r.URL.Path == "/" {
 				if tokens, ok := r.URL.Query()["token"]; ok {
 					if len(tokens) == 1 && subtle.ConstantTimeCompare([]byte(tokens[0]), []byte(token)) == 1 {
-						http.SetCookie(w, &http.Cookie{ //nolint:gosec // G124: loopback is plain HTTP; Secure would stop the browser storing the cookie
-							Name:     SessionCookieName,
-							Value:    token,
-							Path:     "/",
-							HttpOnly: true,
-							SameSite: http.SameSiteStrictMode,
-						})
+						setSessionCookie(w, token)
 						w.Header().Set("Cache-Control", "no-store")
 						http.Redirect(w, r, "/", http.StatusFound)
 						return
@@ -101,8 +110,7 @@ func authGate(token string) func(http.Handler) http.Handler {
 					return
 				}
 			}
-			cookie, err := r.Cookie(SessionCookieName)
-			if err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(token)) != 1 {
+			if !validSessionCookie(r, token) {
 				writeError(w, http.StatusUnauthorized, "unauthorized")
 				return
 			}

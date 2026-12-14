@@ -359,10 +359,14 @@ func (s *Server) closeUnusedConns() {
 	}
 }
 
-func validateStaticFS(fsys fs.FS) error {
-	info, err := fs.Stat(fsys, "index.html")
+func validateStaticEntry(fsys fs.FS, entry string, missingErr error) error {
+	info, err := fs.Stat(fsys, entry)
 	if errors.Is(err, fs.ErrNotExist) || (err == nil && info.IsDir()) {
-		return ErrMissingAssets
+		return missingErr
 	}
 	return err
+}
+
+func validateStaticFS(fsys fs.FS) error {
+	return validateStaticEntry(fsys, "index.html", ErrMissingAssets)
 }

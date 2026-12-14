@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/dbrmbota/excaly/internal/headless"
 	"github.com/dbrmbota/excaly/internal/render"
 	"github.com/dbrmbota/excaly/internal/session"
 )
@@ -30,14 +31,15 @@ func newRenderCmd(deps openDeps) *cobra.Command {
 	var flags renderFlags
 	cmd := &cobra.Command{
 		Use:   "render <file> -o <image.png|image.svg>",
-		Short: "Render a saved .excalidraw file to PNG or SVG through an open browser tab",
+		Short: "Render a saved .excalidraw file to PNG or SVG",
 		Long: `Render the saved scene of an .excalidraw file to a PNG or SVG image.
 
-The scene is read once from disk and exported by the browser tab that
-"excaly open" already has for this file, so fonts and shapes match what you
-see. Unsaved browser edits are not included. The output format follows the
-extension of -o. The destination directory must exist; an existing image is
-replaced only after a successful render.
+The scene is read once from disk and exported by an open "excaly open"
+browser tab when available, or by a one-shot headless local Chrome or Chromium
+browser otherwise (set EXCALY_BROWSER to override discovery). Unsaved browser
+edits are not included. The output format follows the extension of -o. The
+destination directory must exist; an existing image is replaced only after a
+successful render.
 
 Any failure exits with status 1 and one message on stderr.`,
 		Example: `  excaly render arch.excalidraw -o arch.png
@@ -70,7 +72,18 @@ func runRender(cmd *cobra.Command, deps openDeps, source string, flags renderFla
 	if err != nil {
 		return err
 	}
-	service := render.Service{Live: session.LiveExecutor{Registry: reg, Client: deps.sessionClient()}}
+	fallback := deps.renderFallback
+	if fallback == nil {
+		fallback = headless.Executor{
+			Warn: func(err error) {
+				writeRenderWarning(cmd, err)
+			},
+		}
+	}
+	service := render.Service{
+		Live:     session.LiveExecutor{Registry: reg, Client: deps.sessionClient()},
+		Fallback: fallback,
+	}
 	report, err := service.Run(cmd.Context(), render.Request{
 		Source:  source,
 		Output:  flags.output,
@@ -132,6 +145,10 @@ func writeRenderReport(cmd *cobra.Command, report render.Report, jsonOut bool) e
 	}
 	_, err := fmt.Fprintf(out, "%s (%s × %s)\n", report.Path, formatDimension(report.Width), formatDimension(report.Height))
 	return err
+}
+
+func writeRenderWarning(cmd *cobra.Command, err error) {
+	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %v\n", err)
 }
 
 func formatDimension(v float64) string {
