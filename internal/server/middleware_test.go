@@ -201,3 +201,67 @@ func TestTokenIsUniquePerRunWith256BitsOfEntropy(t *testing.T) {
 		}
 	}
 }
+
+func TestControlRejectsAnyOrigin(t *testing.T) {
+	file := openFile(t, validScene)
+	srv := listen(t, file, newBroker(file))
+	good := "http://" + srv.Addr()
+	origins := []struct {
+		name   string
+		values []string
+	}{
+		{"matching", []string{good}},
+		{"mismatching", []string{"http://evil.example"}},
+		{"empty", []string{""}},
+		{"duplicate", []string{good, good}},
+	}
+	for _, tc := range origins {
+		for _, path := range []string{"/api/health", "/api/control/shutdown"} {
+			method := http.MethodGet
+			if path == "/api/control/shutdown" {
+				method = http.MethodPost
+			}
+			t.Run(method+" "+path+" "+tc.name, func(t *testing.T) {
+				req := bearerRequest(srv, method, path, nil)
+				req.Header["Origin"] = tc.values
+				rec := serve(srv, req)
+				assertStatus(t, rec, http.StatusForbidden)
+				assertErrorBody(t, rec, "forbidden origin")
+			})
+		}
+	}
+	assertNotShutdownRequested(t, srv)
+
+	// Host check runs before the control plane.
+	req := bearerRequest(srv, http.MethodGet, "/api/health", nil)
+	req.Host = "evil.example:1"
+	assertStatus(t, serve(srv, req), http.StatusForbidden)
+}
+
+func TestControlPathCleaningDispatchesToControlMux(t *testing.T) {
+	file := openFile(t, validScene)
+	srv := listen(t, file, newBroker(file))
+
+	// Cookie-only requests to dirty control paths get 401 from bearerAuth; on
+	// the browser mux a valid cookie would instead reach the mux redirect (307).
+	for _, path := range []string{"//api/health", "/api//health", "/api/../api/health", "/api/control/../health", "/api/control//shutdown"} {
+		t.Run("cookie-only "+path, func(t *testing.T) {
+			method := http.MethodGet
+			assertStatus(t, serve(srv, authorizedRequest(srv, method, path, nil)), http.StatusUnauthorized)
+		})
+		t.Run("bearer "+path, func(t *testing.T) {
+			rec := serve(srv, bearerRequest(srv, http.MethodGet, path, nil))
+			if rec.Code != http.StatusTemporaryRedirect {
+				t.Errorf("status = %d, want 307 mux redirect to cleaned path; body: %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// A path that cleans out of control space stays on the browser mux.
+	rec := serve(srv, authorizedRequest(srv, http.MethodGet, "/api/health/../file", nil))
+	assertStatus(t, rec, http.StatusTemporaryRedirect)
+	if loc := rec.Header().Get("Location"); loc != "/api/file" {
+		t.Errorf("redirect Location = %q, want /api/file", loc)
+	}
+	assertStatus(t, serve(srv, bearerRequest(srv, http.MethodGet, "/api/health/../file", nil)), http.StatusUnauthorized)
+}

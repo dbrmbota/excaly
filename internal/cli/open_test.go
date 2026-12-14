@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/dbrmbota/excaly/internal/server"
+	"github.com/dbrmbota/excaly/internal/session"
 )
 
 const (
@@ -34,6 +36,21 @@ const (
 )
 
 var openTestAuthURL = regexp.MustCompile(`^http://127\.0\.0\.1:[0-9]+/\?token=[A-Za-z0-9_-]+$`)
+
+// TestMain isolates every CLI test's session registry under a temp cache dir so
+// descriptors never reach the developer's real cache dir. Individual tests may
+// override EXCALY_CACHE_DIR with t.Setenv.
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("/tmp", "excaly-cli-test-cache-*")
+	if err != nil {
+		println("excaly cli tests: create temp cache dir:", err.Error())
+		os.Exit(1)
+	}
+	_ = os.Setenv("EXCALY_CACHE_DIR", dir)
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
 
 type fakeBrowser struct {
 	mu   sync.Mutex
@@ -587,5 +604,252 @@ func TestOpenDevServesAPIOnlyWithoutBuiltAssets(t *testing.T) {
 	}
 	if err := run.stop(t); err != nil {
 		t.Fatalf("ExecuteContext() error = %v, want nil", err)
+	}
+}
+
+func parseAuthURLParts(t *testing.T, raw string) (string, string) {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", raw, err)
+	}
+	return u.Query().Get("token"), u.Host
+}
+
+func readDescriptorCLI(t *testing.T, path string) session.Descriptor {
+	t.Helper()
+	data, err := os.ReadFile(path) //nolint:gosec // G304: test reads its own descriptor
+	if err != nil {
+		t.Fatal(err)
+	}
+	var desc session.Descriptor
+	if err := json.Unmarshal(data, &desc); err != nil {
+		t.Fatalf("decode descriptor %q: %v", data, err)
+	}
+	return desc
+}
+
+func openEventsCancellable(t *testing.T, client *http.Client, base string) (<-chan string, context.CancelFunc) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"api/events", nil)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		cancel()
+		t.Fatalf("GET /api/events error: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		cancel()
+		t.Fatalf("GET /api/events status = %d, want 200", resp.StatusCode)
+	}
+	lines := make(chan string, 64)
+	go func() {
+		defer close(lines)
+		defer func() { _ = resp.Body.Close() }()
+		scanner := bufio.NewScanner(resp.Body)
+		for scanner.Scan() {
+			select {
+			case lines <- scanner.Text():
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return lines, cancel
+}
+
+func TestOpenRegistersDescriptorAndTruncatesOnCancel(t *testing.T) {
+	isolateCacheDir(t)
+	path := openTestScenePath(t)
+	canonical := canonicalForPath(t, path)
+	reg, _, descPath := descriptorPathForScene(t, path)
+
+	run := startOpenRun(t, newRootCmd(BuildInfo{}, openTestDeps(&fakeBrowser{})), "open", path, "--no-open")
+	authURL := run.authURL(t)
+	token, host := parseAuthURLParts(t, authURL)
+
+	desc := readDescriptorCLI(t, descPath)
+	if desc.Token != token || desc.Addr != host || desc.FilePath != canonical || desc.PID != os.Getpid() || desc.Version != 1 {
+		t.Errorf("descriptor = %+v, want token/host/canonical/pid/v1 match", desc)
+	}
+	if got := desc.AuthURL(); got != authURL {
+		t.Errorf("descriptor AuthURL = %q, want %q", got, authURL)
+	}
+	if info, err := os.Stat(descPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("descriptor mode/err = %v/%v, want 0600", info, err)
+	}
+	if _, _, err := reg.Lookup(t.Context(), path); err != nil {
+		t.Fatalf("Lookup(running) = %v, want nil", err)
+	}
+
+	if err := run.stop(t); err != nil {
+		t.Fatalf("stop = %v, want nil", err)
+	}
+	if info, err := os.Stat(descPath); err != nil || info.Size() != 0 {
+		t.Errorf("descriptor after cancel size/err = %v/%v, want 0/nil", info, err)
+	}
+}
+
+func TestOpenTruncatesDescriptorOnHTTPShutdown(t *testing.T) {
+	isolateCacheDir(t)
+	path := openTestScenePath(t)
+	_, _, descPath := descriptorPathForScene(t, path)
+
+	run := startOpenRun(t, newRootCmd(BuildInfo{}, openTestDeps(&fakeBrowser{})), "open", path, "--no-open")
+	authURL := run.authURL(t)
+	token, host := parseAuthURLParts(t, authURL)
+
+	req, err := http.NewRequest(http.MethodPost, "http://"+host+"/api/control/shutdown", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := (&http.Client{Timeout: openTestTimeout}).Do(req)
+	if err != nil {
+		t.Fatalf("POST shutdown: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST shutdown status = %d, want 202", resp.StatusCode)
+	}
+
+	if err := waitOpenRunDone(t, run); err != nil {
+		t.Fatalf("open run after HTTP shutdown = %v, want nil", err)
+	}
+	if info, err := os.Stat(descPath); err != nil || info.Size() != 0 {
+		t.Errorf("descriptor after HTTP shutdown size/err = %v/%v, want 0/nil", info, err)
+	}
+}
+
+func TestOpenReusesRunningServerViaSymlinkAndTabsBrowserPolicy(t *testing.T) {
+	isolateCacheDir(t)
+	path := openTestScenePath(t)
+	reg := cliRegistry(t)
+	fb1 := &fakeBrowser{}
+	run := startOpenRun(t, newRootCmd(BuildInfo{}, openTestDeps(fb1)), "open", path)
+	authURL := run.authURL(t)
+	base := openTestBase(authURL)
+	client := openTestBrowserClient(t, authURL)
+	lines, cancelSSE := openEventsCancellable(t, client, base)
+	openTestWaitLine(t, lines, func(l string) bool { return l == ": connected" })
+
+	linkPath := filepath.Join(t.TempDir(), "link.excalidraw")
+	if err := os.Symlink(path, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	fb2 := &fakeBrowser{}
+	out, _, err := executeCLISync(t, openTestDeps(fb2), "open", linkPath)
+	if err != nil {
+		t.Fatalf("second open (symlink, tabs=1) = %v, want nil reuse", err)
+	}
+	if strings.TrimSpace(out) != authURL {
+		t.Errorf("second open stdout = %q, want %q", strings.TrimSpace(out), authURL)
+	}
+	if len(fb2.openedURLs()) != 0 {
+		t.Errorf("browser opened on reuse with tabs=1: %v, want none", fb2.openedURLs())
+	}
+
+	cancelSSE()
+	deadline := time.Now().Add(openTestTimeout)
+	for {
+		_, health, lookupErr := reg.Lookup(t.Context(), path)
+		if lookupErr == nil && health.Tabs == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("tabs never dropped to 0 (health=%+v err=%v)", health, lookupErr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	fb3 := &fakeBrowser{}
+	out, _, err = executeCLISync(t, openTestDeps(fb3), "open", path)
+	if err != nil {
+		t.Fatalf("third open (tabs=0) = %v, want nil reuse", err)
+	}
+	if strings.TrimSpace(out) != authURL {
+		t.Errorf("third open stdout = %q, want %q", strings.TrimSpace(out), authURL)
+	}
+	if urls := fb3.openedURLs(); !slices.Equal(urls, []string{authURL}) {
+		t.Errorf("browser on reuse with tabs=0 = %v, want [%s]", urls, authURL)
+	}
+
+	if err := run.stop(t); err != nil {
+		t.Fatalf("stop first run = %v, want nil", err)
+	}
+}
+
+func TestOpenPortMismatchAndMatchOnReuse(t *testing.T) {
+	isolateCacheDir(t)
+	path := openTestScenePath(t)
+	run := startOpenRun(t, newRootCmd(BuildInfo{}, openTestDeps(&fakeBrowser{})), "open", path, "--no-open")
+	authURL := run.authURL(t)
+	_, host := parseAuthURLParts(t, authURL)
+	_, portStr, err := net.SplitHostPort(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := port + 1
+	if other > 65535 {
+		other = port - 1
+	}
+
+	fbBad := &fakeBrowser{}
+	out, _, err := executeCLISync(t, openTestDeps(fbBad), "open", path, "--port="+strconv.Itoa(other))
+	if err == nil || !strings.Contains(err.Error(), "port") {
+		t.Fatalf("open --port mismatch error = %v, want port error", err)
+	}
+	if strings.TrimSpace(out) != "" {
+		t.Errorf("open --port mismatch stdout = %q, want empty", out)
+	}
+	if len(fbBad.openedURLs()) != 0 {
+		t.Errorf("browser opened on port mismatch: %v", fbBad.openedURLs())
+	}
+
+	fbGood := &fakeBrowser{}
+	out, _, err = executeCLISync(t, openTestDeps(fbGood), "open", path, "--port="+strconv.Itoa(port), "--no-open")
+	if err != nil {
+		t.Fatalf("open --port match = %v, want nil", err)
+	}
+	if strings.TrimSpace(out) != authURL {
+		t.Errorf("open --port match stdout = %q, want %q", strings.TrimSpace(out), authURL)
+	}
+
+	if err := run.stop(t); err != nil {
+		t.Fatalf("stop = %v, want nil", err)
+	}
+}
+
+func TestOpenRecoversStaleDescriptor(t *testing.T) {
+	isolateCacheDir(t)
+	path := openTestScenePath(t)
+	reg, canonical, descPath := descriptorPathForScene(t, path)
+	dead := deadAddrCLI(t)
+	writeDescriptorCLI(t, reg, canonical, session.Descriptor{
+		Version: 1, PID: os.Getpid(), FilePath: canonical,
+		Addr: dead, URL: "http://" + dead + "/", Token: "dead-token", StartedAt: time.Now().UTC(),
+	})
+
+	run := startOpenRun(t, newRootCmd(BuildInfo{}, openTestDeps(&fakeBrowser{})), "open", path, "--no-open")
+	authURL := run.authURL(t)
+	token, host := parseAuthURLParts(t, authURL)
+	desc := readDescriptorCLI(t, descPath)
+	if desc.Token != token || desc.Addr != host {
+		t.Errorf("descriptor after stale recovery = %+v, want fresh token/host %q %q", desc, token, host)
+	}
+	if err := run.stop(t); err != nil {
+		t.Fatalf("stop = %v, want nil", err)
+	}
+	if info, err := os.Stat(descPath); err != nil || info.Size() != 0 {
+		t.Errorf("descriptor after stop size/err = %v/%v, want 0/nil", info, err)
 	}
 }

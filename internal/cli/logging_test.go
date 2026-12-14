@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/dbrmbota/excaly/internal/cli"
+	"github.com/dbrmbota/excaly/internal/paths"
 )
 
 func TestParseLogLevelEmptyDefaultsToWarn(t *testing.T) {
@@ -57,7 +59,7 @@ func TestParseLogLevelRejectsUnknownValues(t *testing.T) {
 
 func TestNewLoggerFiltersBelowLevelAndWritesTextFormat(t *testing.T) {
 	var buf bytes.Buffer
-	logger := cli.NewLogger(&buf, slog.LevelWarn)
+	logger := cli.NewLogger(&buf, slog.LevelWarn, "")
 
 	logger.Info("hidden message")
 	logger.Warn("visible message", "key", "value")
@@ -73,6 +75,39 @@ func TestNewLoggerFiltersBelowLevelAndWritesTextFormat(t *testing.T) {
 	}
 }
 
+func TestNewLoggerDetachChildWritesToCacheFileNotWriter(t *testing.T) {
+	cache := t.TempDir()
+	t.Setenv("EXCALY_CACHE_DIR", cache)
+	t.Setenv("EXCALY_DETACH_CHILD", "1")
+	scene := filepath.Join(cache, "scene.excalidraw")
+	if err := os.WriteFile(scene, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := paths.Resolve(scene)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	logger := cli.NewLogger(&buf, slog.LevelWarn, scene)
+	logger.Warn("child visible marker")
+
+	if buf.Len() != 0 {
+		t.Errorf("writer received %q, want nothing in detached child", buf.String())
+	}
+	logPath := filepath.Join(cache, "logs", paths.Hash(canonical)+".log")
+	data, err := os.ReadFile(logPath) //nolint:gosec // G304: test reads its own child log file
+	if err != nil {
+		t.Fatalf("read child log file: %v", err)
+	}
+	if !strings.Contains(string(data), "child visible marker") {
+		t.Errorf("child log = %q, want marker", data)
+	}
+	if info, err := os.Stat(logPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("child log mode/err = %v/%v, want 0600", info, err)
+	}
+}
+
 func TestNewLoggerFromEnvUnsetDefaultsToWarn(t *testing.T) {
 	t.Setenv(cli.LogLevelEnv, "")
 	if err := os.Unsetenv(cli.LogLevelEnv); err != nil {
@@ -80,7 +115,7 @@ func TestNewLoggerFromEnvUnsetDefaultsToWarn(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	logger, err := cli.NewLoggerFromEnv(&buf)
+	logger, err := cli.NewLoggerFromEnv(&buf, "")
 	if err != nil {
 		t.Fatalf("NewLoggerFromEnv error: %v", err)
 	}
@@ -100,7 +135,7 @@ func TestNewLoggerFromEnvValidLevelEnablesRecords(t *testing.T) {
 	t.Setenv(cli.LogLevelEnv, "debug")
 
 	var buf bytes.Buffer
-	logger, err := cli.NewLoggerFromEnv(&buf)
+	logger, err := cli.NewLoggerFromEnv(&buf, "")
 	if err != nil {
 		t.Fatalf("NewLoggerFromEnv error: %v", err)
 	}
@@ -115,7 +150,7 @@ func TestNewLoggerFromEnvFailsFastOnInvalidLevel(t *testing.T) {
 	t.Setenv(cli.LogLevelEnv, "verbose")
 
 	var buf bytes.Buffer
-	logger, err := cli.NewLoggerFromEnv(&buf)
+	logger, err := cli.NewLoggerFromEnv(&buf, "")
 	if err == nil {
 		t.Fatal("NewLoggerFromEnv with invalid level returned nil error, want error")
 	}

@@ -14,8 +14,10 @@ hurt Windows portability; a second listener duplicates server lifecycle.
 ## Decision
 
 Store one `0600` file per canonical path at
-`$XDG_RUNTIME_DIR/excaly/sessions/<sha256>.json` (fallback
-`/tmp/excaly-<uid>/sessions/`, `0700` dir) with PID, path, addr, URL, token.
+`<os.UserCacheDir()>/excaly/sessions/<sha256>.json` (`0700` dir;
+`EXCALY_CACHE_DIR` overrides the cache root, giving
+`<EXCALY_CACHE_DIR>/sessions/<sha256>.json`) with version, PID, path, addr,
+URL, token, and start time.
 Lock via `github.com/gofrs/flock`: startup takes `Lock()`, probes
 `GET /api/health`, binds if dead, writes in-place (truncate + write, never
 rename/unlink so the inode stays stable; truncate on clean shutdown); readers

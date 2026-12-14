@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	stdsync "sync"
+
+	"github.com/dbrmbota/excaly/internal/paths"
 )
 
 const TempFilePrefix = ".excaly-tmp-"
@@ -67,7 +69,7 @@ type File struct {
 }
 
 func Open(path string) (*File, error) {
-	target, err := resolveTarget(path)
+	target, err := paths.Resolve(path)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +105,7 @@ func Open(path string) (*File, error) {
 	}
 
 	f.mode = info.Mode().Perm()
-	raw, err := os.ReadFile(target) //nolint:gosec // G304: target is resolved once by resolveTarget
+	raw, err := os.ReadFile(target) //nolint:gosec // G304: target is resolved once by paths.Resolve
 	if err != nil {
 		return nil, err
 	}

@@ -22,6 +22,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	states, unsubscribe := s.broker.Subscribe()
 	defer unsubscribe()
+	s.activeTabs.Add(1)
+	defer s.activeTabs.Add(-1)
 
 	flush := func() error { return http.NewResponseController(w).Flush() }
 	if _, err := io.WriteString(w, ": connected\n\n"); err != nil {

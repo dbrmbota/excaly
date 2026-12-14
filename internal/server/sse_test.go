@@ -174,3 +174,54 @@ func TestShutdownClosesOpenStreamsAndServeReturnsNil(t *testing.T) {
 		t.Errorf("Serve() = %v, want nil after Shutdown", err)
 	}
 }
+
+func waitForTabs(t *testing.T, srv *server.Server, want int) {
+	t.Helper()
+	deadline := time.Now().Add(sseTimeout)
+	for time.Now().Before(deadline) {
+		if srv.Tabs() == want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("Tabs() = %d, want %d", srv.Tabs(), want)
+}
+
+func TestTabsTracksLiveSSEConnectionsExcludingHEAD(t *testing.T) {
+	file := openFile(t, validScene)
+	srv := listen(t, file, newBroker(file))
+	startServing(srv)
+	client := browserClient(t, srv)
+	waitForTabs(t, srv, 0)
+
+	// HEAD /api/events returns headers without registering a tab.
+	req := authorizedRequest(srv, http.MethodHead, "/api/events", nil)
+	assertStatus(t, serve(srv, req), http.StatusOK)
+	waitForTabs(t, srv, 0)
+
+	ctxA, cancelA := context.WithCancel(t.Context())
+	defer cancelA()
+	respA := openEventStream(t, ctxA, srv, client.Jar)
+	readSSEFrame(t, bufio.NewReader(respA.Body))
+	waitForTabs(t, srv, 1)
+
+	// Health reports the live tab count.
+	rec := serve(srv, bearerRequest(srv, http.MethodGet, "/api/health", nil))
+	assertStatus(t, rec, http.StatusOK)
+	var body healthBody
+	decodeBody(t, rec, &body)
+	if body.Tabs != 1 {
+		t.Errorf("health tabs = %d, want 1", body.Tabs)
+	}
+
+	ctxB, cancelB := context.WithCancel(t.Context())
+	defer cancelB()
+	respB := openEventStream(t, ctxB, srv, client.Jar)
+	readSSEFrame(t, bufio.NewReader(respB.Body))
+	waitForTabs(t, srv, 2)
+
+	cancelA()
+	waitForTabs(t, srv, 1)
+	cancelB()
+	waitForTabs(t, srv, 0)
+}

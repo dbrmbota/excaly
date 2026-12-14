@@ -112,6 +112,7 @@ async function launch(
   } else {
     env.EXCALY_TEST_SAVE_DEBOUNCE_MS = String(opts.debounceMs);
   }
+  env.EXCALY_CACHE_DIR = path.join(dir, ".cache");
   const child = spawn(
     binaryPath,
     ["open", filePath, "--no-open", "--port", "0"],

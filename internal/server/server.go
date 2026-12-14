@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	filesync "github.com/dbrmbota/excaly/internal/sync"
@@ -121,6 +122,9 @@ type Server struct {
 	connMu            sync.Mutex
 	newConns          map[net.Conn]struct{}
 	shuttingDown      bool
+	activeTabs        atomic.Int64
+	shutdownReq       chan struct{}
+	shutdownOnce      sync.Once
 }
 
 // Listen binds 127.0.0.1 eagerly so Addr, Host, and Origin are fixed at construction.
@@ -161,16 +165,17 @@ func Listen(file *filesync.File, broker *filesync.Broker, opts ...Option) (*Serv
 
 	addr := ln.Addr().String()
 	s := &Server{
-		file:     file,
-		broker:   broker,
-		cfg:      cfg,
-		token:    token,
-		addr:     addr,
-		listener: ln,
-		sseDone:  make(chan struct{}),
-		newConns: make(map[net.Conn]struct{}),
+		file:        file,
+		broker:      broker,
+		cfg:         cfg,
+		token:       token,
+		addr:        addr,
+		listener:    ln,
+		sseDone:     make(chan struct{}),
+		newConns:    make(map[net.Conn]struct{}),
+		shutdownReq: make(chan struct{}),
 	}
-	s.handler = hostCheck(addr)(originCheck("http://" + addr)(authGate(token)(s.routes())))
+	s.handler = hostCheck(addr)(s.routes())
 	s.httpServer = &http.Server{
 		Handler:           s.handler,
 		ReadHeaderTimeout: DefaultReadHeaderTimeout,
@@ -195,6 +200,14 @@ func (s *Server) AuthURL() string {
 
 func (s *Server) Token() string {
 	return s.token
+}
+
+func (s *Server) Tabs() int {
+	return int(s.activeTabs.Load())
+}
+
+func (s *Server) ShutdownRequested() <-chan struct{} {
+	return s.shutdownReq
 }
 
 func (s *Server) Handler() http.Handler {
@@ -230,6 +243,35 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) routes() http.Handler {
+	browser := originCheck("http://" + s.addr)(authGate(s.token)(s.browserRoutes()))
+	control := rejectAnyOrigin(bearerAuth(s.token)(s.controlRoutes()))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isControlPath(r.URL.Path) {
+			control.ServeHTTP(w, r)
+			return
+		}
+		browser.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) controlRoutes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("POST /api/control/shutdown", s.handleShutdown)
+	mux.HandleFunc("/", s.handleControlNotFound)
+	return mux
+}
+
+func (s *Server) handleControlNotFound(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/api/health", "/api/control/shutdown":
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	default:
+		writeError(w, http.StatusNotFound, "not found")
+	}
+}
+
+func (s *Server) browserRoutes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/file", s.handleGetFile)
 	mux.HandleFunc("PUT /api/file", s.handlePutFile)
@@ -248,6 +290,15 @@ func (s *Server) routes() http.Handler {
 		page(w, r)
 	})
 	return mux
+}
+
+func (s *Server) handleAPINotFound(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/api/file", "/api/events":
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	default:
+		writeError(w, http.StatusNotFound, "not found")
+	}
 }
 
 func (s *Server) stopSSE() {

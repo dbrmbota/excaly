@@ -5,6 +5,8 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"net/http"
+	"path"
+	"strings"
 )
 
 func generateSecret() (string, error) {
@@ -20,6 +22,39 @@ func hostCheck(host string) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Host != host {
 				writeError(w, http.StatusForbidden, "forbidden host")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func isControlPath(rawPath string) bool {
+	cleaned := path.Clean(rawPath)
+	return cleaned == "/api/health" || cleaned == "/api/control" || strings.HasPrefix(cleaned, "/api/control/")
+}
+
+func rejectAnyOrigin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(r.Header.Values("Origin")) > 0 {
+			writeError(w, http.StatusForbidden, "forbidden origin")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func bearerAuth(token string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			values := r.Header.Values("Authorization")
+			if len(values) != 1 || !strings.HasPrefix(values[0], "Bearer ") {
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			presented := strings.TrimPrefix(values[0], "Bearer ")
+			if subtle.ConstantTimeCompare([]byte(presented), []byte(token)) != 1 {
+				writeError(w, http.StatusUnauthorized, "unauthorized")
 				return
 			}
 			next.ServeHTTP(w, r)
