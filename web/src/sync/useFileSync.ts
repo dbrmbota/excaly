@@ -7,7 +7,6 @@ import type {
 } from "@excalidraw/excalidraw/types";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import type { SyncApiClient } from "@/sync/api";
-import { createSyncApiClient } from "@/sync/api";
 import type { SyncSnapshotStore } from "@/sync/controller";
 import { SyncController } from "@/sync/controller";
 
@@ -24,10 +23,10 @@ export interface FileSync {
   readonly forceOverwrite: () => void;
 }
 
-export function useFileSync(api?: SyncApiClient): FileSync {
+export function useFileSync(api: SyncApiClient): FileSync {
   const controllerRef = useRef<SyncController | null>(null);
   if (controllerRef.current === null) {
-    controllerRef.current = new SyncController(api ?? createSyncApiClient());
+    controllerRef.current = new SyncController(api);
   }
   const controller = controllerRef.current;
 

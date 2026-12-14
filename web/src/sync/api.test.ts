@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { createEventStream } from "@/events/stream";
 import type { InvalidFileState, OkFileState } from "@/sync/api";
 import { createSyncApiClient } from "@/sync/api";
 import { createEventSourceFactory } from "@/test/fakeEventSource";
@@ -241,11 +242,11 @@ describe("createSyncApiClient.subscribeEvents", () => {
       onInvalid: vi.fn<(state: InvalidFileState) => void>(),
       onError: vi.fn<(event: { closed: boolean }) => void>(),
     };
-    const subscription = createSyncApiClient(
-      undefined,
-      factory,
-    ).subscribeEvents(handlers);
-    return { sources, handlers, subscription };
+    const stream = createEventStream(vi.fn(), factory);
+    const subscription = createSyncApiClient(undefined, stream).subscribeEvents(
+      handlers,
+    );
+    return { sources, handlers, subscription, stream };
   }
 
   it("connects to /api/events", () => {
@@ -299,18 +300,15 @@ describe("createSyncApiClient.subscribeEvents", () => {
     },
   );
 
-  it("close() removes listeners, suppresses late events, and is idempotent", () => {
+  it("close() only unsubscribes, suppresses late events, and is idempotent", () => {
     const { sources, handlers, subscription } = subscribe();
     const [source] = sources;
     expect(source.listenerCount("scene")).toBe(1);
 
     subscription.close();
 
-    expect(source.readyState).toBe(2);
-    expect(source.listenerCount("scene")).toBe(0);
-    expect(source.listenerCount("open")).toBe(0);
-    expect(source.listenerCount("invalid")).toBe(0);
-    expect(source.listenerCount("error")).toBe(0);
+    expect(source.readyState).not.toBe(2);
+    expect(source.listenerCount("scene")).toBe(1);
 
     source.emitOpen();
     source.emitScene({ status: "ok", revision: 2, content: scene });

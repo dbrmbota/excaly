@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dbrmbota/excaly/internal/atomicfile"
 	filesync "github.com/dbrmbota/excaly/internal/sync"
 )
 
@@ -94,7 +95,7 @@ func TestWatcherDetectsAtomicTempFileRename(t *testing.T) {
 	rec := &stateRecorder{}
 	startRecordedWatcher(t, file, rec)
 
-	tmp := filepath.Join(dir, filesync.TempFilePrefix+"manual")
+	tmp := filepath.Join(dir, atomicfile.TempFilePrefix+"manual")
 	if err := os.WriteFile(tmp, []byte(sceneCompactB), 0o600); err != nil {
 		t.Fatalf("WriteFile(tmp): %v", err)
 	}
@@ -139,7 +140,7 @@ func TestWatcherIgnoresSiblingAndTempFiles(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "sibling.excalidraw"), []byte(sceneCompactB), 0o600); err != nil {
 		t.Fatalf("WriteFile(sibling): %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, filesync.TempFilePrefix+"stray"), []byte(sceneCompactB), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, atomicfile.TempFilePrefix+"stray"), []byte(sceneCompactB), 0o600); err != nil {
 		t.Fatalf("WriteFile(temp): %v", err)
 	}
 

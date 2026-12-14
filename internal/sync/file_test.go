@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dbrmbota/excaly/internal/atomicfile"
 	filesync "github.com/dbrmbota/excaly/internal/sync"
 )
 
@@ -119,7 +120,7 @@ func tempFiles(t *testing.T, dir string) []string {
 	}
 	var names []string
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), filesync.TempFilePrefix) {
+		if strings.HasPrefix(entry.Name(), atomicfile.TempFilePrefix) {
 			names = append(names, entry.Name())
 		}
 	}
@@ -484,11 +485,11 @@ func TestIsTempFileMatchesPrefixedNames(t *testing.T) {
 		name string
 		want bool
 	}{
-		{name: filesync.TempFilePrefix + "123", want: true},
-		{name: filepath.Join("sub", filesync.TempFilePrefix+"abc"), want: true},
+		{name: atomicfile.TempFilePrefix + "123", want: true},
+		{name: filepath.Join("sub", atomicfile.TempFilePrefix+"abc"), want: true},
 		{name: "scene.excalidraw", want: false},
 		{name: "excaly-tmp-1", want: false},
-		{name: "x" + filesync.TempFilePrefix, want: false},
+		{name: "x" + atomicfile.TempFilePrefix, want: false},
 	}
 	for _, tc := range cases {
 		if got := filesync.IsTempFile(tc.name); got != tc.want {

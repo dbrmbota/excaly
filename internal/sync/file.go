@@ -3,6 +3,7 @@
 package sync
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -12,10 +13,9 @@ import (
 	"strings"
 	stdsync "sync"
 
+	"github.com/dbrmbota/excaly/internal/atomicfile"
 	"github.com/dbrmbota/excaly/internal/paths"
 )
-
-const TempFilePrefix = ".excaly-tmp-"
 
 type Status string
 
@@ -87,7 +87,7 @@ func Open(path string) (*File, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := atomicWrite(target, data, defaultSceneMode); err != nil {
+		if err := atomicfile.Write(context.Background(), target, data, defaultSceneMode); err != nil {
 			return nil, err
 		}
 		f.status = StatusOK
@@ -148,7 +148,7 @@ func (f *File) Save(baseRevision int64, content json.RawMessage, force bool) (in
 		return 0, &ConflictError{State: f.snapshotLocked()}
 	}
 
-	if err := atomicWrite(f.targetPath, formatted, f.mode); err != nil {
+	if err := atomicfile.Write(context.Background(), f.targetPath, formatted, f.mode); err != nil {
 		return 0, err
 	}
 
@@ -187,7 +187,7 @@ func (f *File) Mode() os.FileMode {
 }
 
 func IsTempFile(name string) bool {
-	return strings.HasPrefix(filepath.Base(name), TempFilePrefix)
+	return strings.HasPrefix(filepath.Base(name), atomicfile.TempFilePrefix)
 }
 
 func (f *File) snapshotLocked() State {

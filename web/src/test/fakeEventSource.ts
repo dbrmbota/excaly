@@ -1,4 +1,4 @@
-import type { EventSourceLike } from "@/sync/api";
+import type { EventSourceLike } from "@/events/stream";
 
 const EVENT_SOURCE_OPEN = 1;
 const EVENT_SOURCE_CLOSED = 2;
@@ -49,6 +49,14 @@ export class FakeEventSource implements EventSourceLike {
 
   emitInvalid(state: unknown): void {
     this.emitState("invalid", state);
+  }
+
+  emitRender(payload: unknown): void {
+    this.emitRawRender(JSON.stringify(payload));
+  }
+
+  emitRawRender(data: string): void {
+    this.dispatch("render", new MessageEvent("render", { data }));
   }
 
   emitRawScene(data: string): void {

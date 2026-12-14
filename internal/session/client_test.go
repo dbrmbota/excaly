@@ -39,6 +39,7 @@ type stubControl struct {
 	lastAuth       string
 	lastOrigin     []string
 	lastCookie     string
+	renderHandler  http.HandlerFunc
 }
 
 func newStubControl(t *testing.T, canonical string) (*stubControl, string) {
@@ -136,9 +137,24 @@ func (s *stubControl) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeStubJSON(w, code, map[string]string{"status": "shutting_down"})
+	case "/api/control/render":
+		s.mu.Lock()
+		handler := s.renderHandler
+		s.mu.Unlock()
+		if handler == nil {
+			writeStubJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return
+		}
+		handler(w, r)
 	default:
 		writeStubJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 	}
+}
+
+func (s *stubControl) setRenderHandler(handler http.HandlerFunc) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.renderHandler = handler
 }
 
 func writeStubJSON(w http.ResponseWriter, code int, body any) {

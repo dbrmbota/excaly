@@ -22,16 +22,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	states, unsubscribe := s.broker.Subscribe()
 	defer unsubscribe()
-	s.tabsMu.Lock()
-	s.activeTabs.Add(1)
-	s.tabsMu.Unlock()
-	defer func() {
-		s.tabsMu.Lock()
-		if s.activeTabs.Add(-1) == 0 {
-			s.selection.Reset()
-		}
-		s.tabsMu.Unlock()
-	}()
+	stream := s.render.connect()
+	defer s.render.disconnect(stream, s.selection.Reset)
 
 	flush := func() error { return http.NewResponseController(w).Flush() }
 	if _, err := io.WriteString(w, ": connected\n\n"); err != nil {
@@ -49,6 +41,14 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-s.sseDone:
 			return
+		case <-stream.wake:
+			id, ok := s.render.takeDispatch(stream)
+			if !ok {
+				continue
+			}
+			if err := writeSSERender(w, id); err != nil {
+				return
+			}
 		case state, ok := <-states:
 			if !ok {
 				return
@@ -65,6 +65,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+func writeSSERender(w io.Writer, requestID string) error {
+	data, err := json.Marshal(struct {
+		RequestID string `json:"requestId"`
+	}{requestID})
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "event: render\ndata: %s\n\n", data)
+	return err
 }
 
 func writeSSEState(w io.Writer, state filesync.State) error {

@@ -1,3 +1,5 @@
+import { createEventStream, type EventStream } from "@/events/stream";
+
 export type FileStatePayload =
   | {
       status: "ok";
@@ -53,15 +55,6 @@ export interface SyncEventSubscription {
   close(): void;
 }
 
-export interface EventSourceLike {
-  readonly readyState: number;
-  addEventListener(type: string, listener: (event: Event) => void): void;
-  removeEventListener(type: string, listener: (event: Event) => void): void;
-  close(): void;
-}
-
-export type EventSourceFactory = (url: string) => EventSourceLike;
-
 export interface SyncApiClient {
   getFile(signal?: AbortSignal): Promise<GetFileResult>;
   putFile(req: PutFileRequest, signal?: AbortSignal): Promise<PutFileResult>;
@@ -69,13 +62,10 @@ export interface SyncApiClient {
 }
 
 const FILE_PATH = "/api/file";
-const EVENTS_PATH = "/api/events";
-// Matches the WHATWG EventSource.CLOSED constant even when the global is absent.
-const EVENT_SOURCE_CLOSED = 2;
 
 export function createSyncApiClient(
   fetchImpl: typeof fetch = fetch,
-  eventSourceFactory: EventSourceFactory = defaultEventSourceFactory,
+  events: EventStream = createEventStream(ignoreRender),
 ): SyncApiClient {
   return {
     async getFile(signal) {
@@ -151,61 +141,25 @@ export function createSyncApiClient(
       }
     },
     subscribeEvents(handlers) {
-      const source = eventSourceFactory(EVENTS_PATH);
-      let closed = false;
-      const handleOpen = () => {
-        if (!closed) {
-          handlers.onOpen();
-        }
-      };
-      const handleScene = (event: Event) => {
-        const state = closed ? null : parseMessageState(event);
-        if (state?.status === "ok") {
-          handlers.onScene(state);
-        }
-      };
-      const handleInvalid = (event: Event) => {
-        const state = closed ? null : parseMessageState(event);
-        if (state?.status === "invalid") {
-          handlers.onInvalid(state);
-        }
-      };
-      const handleError = () => {
-        if (!closed) {
-          handlers.onError({
-            closed: source.readyState === EVENT_SOURCE_CLOSED,
-          });
-        }
-      };
-
-      source.addEventListener("open", handleOpen);
-      source.addEventListener("scene", handleScene);
-      source.addEventListener("invalid", handleInvalid);
-      source.addEventListener("error", handleError);
-
-      return {
-        close() {
-          if (closed) {
-            return;
+      return events.subscribe({
+        onOpen: handlers.onOpen,
+        onError: handlers.onError,
+        onEvent(type, data) {
+          const state = parseMessageState(data);
+          if (type === "scene" && state?.status === "ok") {
+            handlers.onScene(state);
+          } else if (type === "invalid" && state?.status === "invalid") {
+            handlers.onInvalid(state);
           }
-          closed = true;
-          source.removeEventListener("open", handleOpen);
-          source.removeEventListener("scene", handleScene);
-          source.removeEventListener("invalid", handleInvalid);
-          source.removeEventListener("error", handleError);
-          source.close();
         },
-      };
+      });
     },
   };
 }
 
-function defaultEventSourceFactory(url: string): EventSourceLike {
-  return new EventSource(url);
-}
+function ignoreRender(): void {}
 
-function parseMessageState(event: Event): FileStatePayload | null {
-  const data = (event as MessageEvent).data;
+function parseMessageState(data: unknown): FileStatePayload | null {
   if (typeof data !== "string") {
     return null;
   }

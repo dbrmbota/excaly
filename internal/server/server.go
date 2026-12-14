@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/dbrmbota/excaly/internal/selection"
@@ -123,8 +122,7 @@ type Server struct {
 	connMu            sync.Mutex
 	newConns          map[net.Conn]struct{}
 	shuttingDown      bool
-	tabsMu            sync.Mutex
-	activeTabs        atomic.Int64
+	render            *renderCoordinator
 	selection         *selection.Store
 	shutdownReq       chan struct{}
 	shutdownOnce      sync.Once
@@ -177,6 +175,7 @@ func Listen(file *filesync.File, broker *filesync.Broker, opts ...Option) (*Serv
 		sseDone:     make(chan struct{}),
 		newConns:    make(map[net.Conn]struct{}),
 		selection:   selection.NewStore(),
+		render:      newRenderCoordinator(),
 		shutdownReq: make(chan struct{}),
 	}
 	s.handler = hostCheck(addr)(s.routes())
@@ -207,10 +206,7 @@ func (s *Server) Token() string {
 }
 
 func (s *Server) Tabs() int {
-	s.tabsMu.Lock()
-	n := int(s.activeTabs.Load())
-	s.tabsMu.Unlock()
-	return n
+	return s.render.tabCount()
 }
 
 func (s *Server) ShutdownRequested() <-chan struct{} {
@@ -266,13 +262,14 @@ func (s *Server) controlRoutes() http.Handler {
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/control/selection", s.handleGetSelection)
 	mux.HandleFunc("POST /api/control/shutdown", s.handleShutdown)
+	mux.HandleFunc("POST /api/control/render", s.handleControlRender)
 	mux.HandleFunc("/", s.handleControlNotFound)
 	return mux
 }
 
 func (s *Server) handleControlNotFound(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
-	case "/api/health", "/api/control/shutdown", "/api/control/selection":
+	case "/api/health", "/api/control/shutdown", "/api/control/selection", "/api/control/render":
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	default:
 		writeError(w, http.StatusNotFound, "not found")
@@ -285,6 +282,10 @@ func (s *Server) browserRoutes() http.Handler {
 	mux.HandleFunc("PUT /api/file", s.handlePutFile)
 	mux.HandleFunc("POST /api/selection", s.handlePostSelection)
 	mux.HandleFunc("GET /api/events", s.handleEvents)
+	mux.HandleFunc("GET /api/render/{id}/input", s.handleRenderInput)
+	mux.HandleFunc("POST /api/render/{id}/result", s.handleRenderResult)
+	mux.HandleFunc("/api/render/{id}/input", s.handleMethodNotAllowed)
+	mux.HandleFunc("/api/render/{id}/result", s.handleMethodNotAllowed)
 	mux.HandleFunc("/api/", s.handleAPINotFound)
 	page := s.handleStatic
 	if s.cfg.apiOnly {
@@ -301,6 +302,10 @@ func (s *Server) browserRoutes() http.Handler {
 	return mux
 }
 
+func (s *Server) handleMethodNotAllowed(w http.ResponseWriter, _ *http.Request) {
+	writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+}
+
 func (s *Server) handleAPINotFound(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/api/file", "/api/events", "/api/selection":
@@ -311,7 +316,10 @@ func (s *Server) handleAPINotFound(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) stopSSE() {
-	s.stopSSEOnce.Do(func() { close(s.sseDone) })
+	s.stopSSEOnce.Do(func() {
+		s.render.close()
+		close(s.sseDone)
+	})
 }
 
 // closeListener treats an already-closed listener as success, since Serve or Shutdown may have closed it.

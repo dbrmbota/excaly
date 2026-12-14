@@ -20,6 +20,11 @@ import (
 
 func setupRegistry(t *testing.T) (*session.Registry, string, string) {
 	t.Helper()
+	return setupRegistryWithClient(t, nil)
+}
+
+func setupRegistryWithClient(t *testing.T, client *session.Client) (*session.Registry, string, string) {
+	t.Helper()
 	dir := t.TempDir()
 	cache := filepath.Join(dir, "cache")
 	t.Setenv("EXCALY_CACHE_DIR", cache)
@@ -31,9 +36,9 @@ func setupRegistry(t *testing.T) (*session.Registry, string, string) {
 	if err != nil {
 		t.Fatalf("paths.Resolve(): %v", err)
 	}
-	reg, err := session.NewRegistry()
+	reg, err := session.NewRegistryWithClient(client)
 	if err != nil {
-		t.Fatalf("NewRegistry(): %v", err)
+		t.Fatalf("NewRegistryWithClient(): %v", err)
 	}
 	return reg, scene, canonical
 }

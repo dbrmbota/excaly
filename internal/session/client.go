@@ -14,7 +14,8 @@ const defaultProbeTimeout = time.Second
 // Client is a strongly typed Bearer client for the loopback control plane.
 // It never sends Origin or cookies and never follows redirects.
 type Client struct {
-	httpClient *http.Client
+	httpClient   *http.Client
+	renderClient *http.Client
 }
 
 func NewClient() *Client {
@@ -26,11 +27,11 @@ func NewClientWithTimeout(timeout time.Duration) *Client {
 		Proxy:             nil,
 		DisableKeepAlives: true,
 	}
-	return &Client{httpClient: &http.Client{
-		Transport:     transport,
-		Timeout:       timeout,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	noRedirect := func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
+	return &Client{
+		httpClient:   &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: noRedirect},
+		renderClient: &http.Client{Transport: transport, CheckRedirect: noRedirect},
+	}
 }
 
 func (c *Client) Health(ctx context.Context, desc Descriptor) (Health, error) {

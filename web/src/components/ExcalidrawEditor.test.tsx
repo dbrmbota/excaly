@@ -24,12 +24,27 @@ import type { Mock } from "vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CONFLICT_NOTICE_EXIT_MS } from "@/components/ConflictNotice";
 import { ExcalidrawEditor } from "@/components/ExcalidrawEditor";
+import type { RenderNotificationHandler } from "@/events/stream";
+import type { ExportedImage } from "@/render/export";
+import { exportScene as exportSceneImpl } from "@/render/export";
 import { DEFAULT_SELECTION_DEBOUNCE_MS } from "@/selection/reporter";
 import {
   DEFAULT_CONFLICT_NOTICE_MS,
   DEFAULT_SAVED_SETTLE_MS,
 } from "@/sync/controller";
 import { FakeEventSource } from "@/test/fakeEventSource";
+
+vi.mock("@/render/export", () => ({ exportScene: vi.fn() }));
+
+const exportScene = vi.mocked(exportSceneImpl);
+
+function deferredImage() {
+  let resolve: (image: ExportedImage) => void = () => {};
+  const promise = new Promise<ExportedImage>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
 
 type FakeExcalidrawAPI = {
   readonly updateScene: Mock;
@@ -139,8 +154,27 @@ const remoteScene = {
   files: {},
 };
 
+const renderTargetScene = {
+  elements: [
+    { id: "r1", type: "rectangle", x: 500, y: 0, width: 100, height: 50 },
+  ],
+  appState: { viewBackgroundColor: "#ffffff" },
+  files: {},
+};
+
+const renderInputBody = {
+  scene: renderTargetScene,
+  options: { format: "png", scale: 1, background: "scene" },
+};
+
 function stubFetch(): Mock<typeof fetch> {
   const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+    if (input === "/api/render/req-1/input") {
+      return new Response(JSON.stringify(renderInputBody), { status: 200 });
+    }
+    if (input === "/api/render/req-1/result" && init?.method === "POST") {
+      return new Response(null, { status: 204 });
+    }
     if (input === "/api/selection" && init?.method === "POST") {
       return new Response(null, { status: 204 });
     }
@@ -186,17 +220,24 @@ function getCalls(fetchMock: Mock<typeof fetch>): number {
   ).length;
 }
 
-function mountEditor(strict = false) {
+function renderPosts(fetchMock: Mock<typeof fetch>) {
+  return fetchMock.mock.calls.filter(
+    ([input, init]) =>
+      input === "/api/render/req-1/result" && init?.method === "POST",
+  );
+}
+
+function mountEditor(strict = false, onRender?: RenderNotificationHandler) {
   const fetchMock = stubFetch();
   FakeEventSource.reset();
   vi.stubGlobal("EventSource", FakeEventSource);
   const view = render(
     strict ? (
       <StrictMode>
-        <ExcalidrawEditor />
+        <ExcalidrawEditor onRender={onRender} />
       </StrictMode>
     ) : (
-      <ExcalidrawEditor />
+      <ExcalidrawEditor onRender={onRender} />
     ),
   );
   return { fetchMock, ...view };
@@ -284,6 +325,7 @@ function badge(): HTMLElement {
 
 describe("ExcalidrawEditor sync wiring", () => {
   afterEach(() => {
+    exportScene.mockReset();
     vi.unstubAllGlobals();
     vi.useRealTimers();
     captured.props = null;
@@ -464,16 +506,13 @@ describe("ExcalidrawEditor sync wiring", () => {
     expect(captured.renders).toBe(rendersBefore);
   });
 
-  it("keeps one live SSE stream across a StrictMode remount and closes it on unmount", async () => {
+  it("shares one live SSE stream across repeat loads and a StrictMode remount, and closes it on unmount", async () => {
     const { unmount } = mountEditor(true);
     await loadInitialData();
     await loadInitialData();
 
-    expect(FakeEventSource.instances.length).toBeGreaterThanOrEqual(2);
-    const live = FakeEventSource.instances.filter(
-      (candidate) => candidate.readyState !== 2,
-    );
-    expect(live).toHaveLength(1);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    expect(FakeEventSource.instances[0].readyState).not.toBe(2);
 
     unmount();
     expect(
@@ -481,6 +520,133 @@ describe("ExcalidrawEditor sync wiring", () => {
         (candidate) => candidate.readyState === 2,
       ),
     ).toBe(true);
+  });
+
+  it("exports the pinned scene B while the editor holds unsaved edit C, without touching the editor, selection or saves", async () => {
+    vi.useFakeTimers();
+    const exportGate = deferredImage();
+    exportScene.mockReturnValue(exportGate.promise);
+    const { fetchMock } = mountEditor();
+    const scene = await loadInitialData();
+    const appState = scene.appState as AppState;
+    emitSseOpen();
+    emitChange(scene.elements, appState, scene.files);
+    emitChange(movedElements(scene.elements, 40), appState, scene.files);
+    const rendersBefore = captured.renders;
+    expect(selectionPosts(fetchMock)).toHaveLength(0);
+
+    act(() => source().emitRender({ requestId: "req-1" }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(exportScene).toHaveBeenCalledTimes(1);
+    const exported = exportScene.mock.calls[0][0] as unknown as {
+      scene: { elements: { x: number }[] };
+    };
+    expect(exported.scene.elements[0].x).toBe(500);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(putBodies(fetchMock)).toHaveLength(1);
+    expect(putBodies(fetchMock)[0].content.elements[0].x).toBe(40);
+    expect(renderPosts(fetchMock)).toHaveLength(0);
+
+    exportGate.resolve({
+      blob: new Blob(["png"], { type: "image/png" }),
+      width: 800,
+      height: 600,
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DEFAULT_SELECTION_DEBOUNCE_MS);
+    });
+
+    expect(renderPosts(fetchMock)).toHaveLength(1);
+    expect(putBodies(fetchMock)).toHaveLength(1);
+    expect(excalidrawApi().updateScene).not.toHaveBeenCalled();
+    expect(excalidrawApi().getSceneElements()[0].x).toBe(40);
+    // Only the report caused by the user's own edit; the export adds none.
+    expect(selectionPosts(fetchMock)).toHaveLength(1);
+    expect(captured.renders).toBe(rendersBefore);
+  });
+
+  it("drops the render result when the editor unmounts during export", async () => {
+    vi.useFakeTimers();
+    const exportGate = deferredImage();
+    exportScene.mockReturnValue(exportGate.promise);
+    const { fetchMock, unmount } = mountEditor();
+    await loadInitialData();
+
+    act(() => source().emitRender({ requestId: "req-1" }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(exportScene).toHaveBeenCalledTimes(1);
+
+    unmount();
+    exportGate.resolve({
+      blob: new Blob(["png"], { type: "image/png" }),
+      width: 1,
+      height: 1,
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(renderPosts(fetchMock)).toHaveLength(0);
+  });
+
+  it("reflects the open stream to a repeat load and delivers each scene event once", async () => {
+    const { fetchMock } = mountEditor();
+    await loadInitialData();
+    emitSseOpen();
+    await wait(0);
+    expect(badge()).toHaveAttribute("data-status", "connected");
+
+    await loadInitialData();
+    await wait(0);
+    expect(badge()).toHaveAttribute("data-status", "connected");
+    expect(FakeEventSource.instances).toHaveLength(1);
+
+    emitSse(remoteScene, 2);
+    await wait(80);
+    expect(excalidrawApi().updateScene).toHaveBeenCalledTimes(1);
+    expect(putBodies(fetchMock)).toHaveLength(0);
+  });
+
+  it("catches up from disk when the shared stream reconnects after a repeat load", async () => {
+    const { fetchMock } = mountEditor();
+    await loadInitialData();
+    await loadInitialData();
+    emitSseOpen();
+    await wait(0);
+
+    emitSseError(false);
+    expect(badge()).toHaveAttribute("data-status", "reconnecting");
+    const before = getCalls(fetchMock);
+    emitSseOpen();
+    expect(badge()).toHaveAttribute("data-status", "connected");
+    expect(getCalls(fetchMock)).toBe(before + 1);
+  });
+
+  it("forwards render notifications to the injected handler and aborts them on unmount", async () => {
+    const onRender = vi.fn<RenderNotificationHandler>();
+    const { fetchMock, unmount } = mountEditor(false, onRender);
+    await loadInitialData();
+    const rendersBefore = captured.renders;
+
+    act(() => source().emitRender({ requestId: "req-1" }));
+    act(() => source().emitRawRender("not json"));
+    act(() => source().emitRender({ requestId: 5 }));
+    await wait(80);
+
+    expect(onRender).toHaveBeenCalledTimes(1);
+    expect(onRender.mock.calls[0][0]).toBe("req-1");
+    expect(putBodies(fetchMock)).toHaveLength(0);
+    expect(captured.renders).toBe(rendersBefore);
+
+    const signal = onRender.mock.calls[0][1];
+    unmount();
+    expect(signal.aborted).toBe(true);
   });
 
   it("reloads the canvas on a 409 ok conflict, dismisses the notice, avoids Excalidraw re-renders, and saves next edit with baseRevision 2", async () => {
