@@ -38,7 +38,7 @@ func newRootCmd(info BuildInfo, deps openDeps) *cobra.Command {
 		Short:        "Edit .excalidraw files in your browser, in sync with disk",
 		SilenceUsage: true,
 	}
-	root.AddCommand(newVersionCmd(info), newOpenCmd(deps), newCloseCmd(deps))
+	root.AddCommand(newVersionCmd(info), newOpenCmd(deps), newCloseCmd(deps), newInspectCmd(deps))
 	return root
 }
 

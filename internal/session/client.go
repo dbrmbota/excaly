@@ -49,6 +49,25 @@ func (c *Client) Health(ctx context.Context, desc Descriptor) (Health, error) {
 	return health, nil
 }
 
+func (c *Client) Selection(ctx context.Context, desc Descriptor) (Selection, error) {
+	resp, err := c.do(ctx, desc, http.MethodGet, "/api/control/selection")
+	if err != nil {
+		return Selection{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return Selection{}, fmt.Errorf("session: selection status %d", resp.StatusCode)
+	}
+	var sel Selection
+	if err := json.NewDecoder(resp.Body).Decode(&sel); err != nil {
+		return Selection{}, fmt.Errorf("session: decode selection: %w", err)
+	}
+	if sel.SelectedElementIDs == nil {
+		sel.SelectedElementIDs = []string{}
+	}
+	return sel, nil
+}
+
 func (c *Client) Shutdown(ctx context.Context, desc Descriptor) error {
 	resp, err := c.do(ctx, desc, http.MethodPost, "/api/control/shutdown")
 	if err != nil {

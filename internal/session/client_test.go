@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +27,9 @@ type stubControl struct {
 	tabs           int
 	healthFilePath string
 	shutdownCode   int
+	selectionCode  int
+	selectionRaw   string
+	selectionState session.Selection
 	malformed      bool
 	redirect       bool
 	delay          time.Duration
@@ -86,6 +90,38 @@ func (s *stubControl) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.redirectHits++
 		s.mu.Unlock()
 		writeStubJSON(w, http.StatusOK, session.Health{Status: "ok", FilePath: s.canonical, Revision: 1})
+	case "/api/control/selection":
+		s.mu.Lock()
+		noFollow := s.redirect
+		malformed := s.malformed
+		code := s.selectionCode
+		raw := s.selectionRaw
+		sel := s.selectionState
+		token := s.token
+		s.mu.Unlock()
+		if noFollow {
+			http.Redirect(w, r, "/api/health2", http.StatusTemporaryRedirect)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			writeStubJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		if malformed {
+			_, _ = fmt.Fprint(w, "{")
+			return
+		}
+		if code != 0 && code != http.StatusOK {
+			writeStubJSON(w, code, map[string]string{"error": "selection error"})
+			return
+		}
+		if raw != "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, raw)
+			return
+		}
+		writeStubJSON(w, http.StatusOK, sel)
 	case "/api/control/shutdown":
 		s.mu.Lock()
 		s.shutdownHits++
@@ -309,6 +345,107 @@ func TestDescriptorValidatePortAuthURL(t *testing.T) {
 	bad.URL = "http://127.0.0.1:99999/"
 	if _, err := bad.Port(); err == nil {
 		t.Error("Port() with port 99999 error = nil, want error")
+	}
+}
+
+func TestClientSelectionPopulatedAndNullViewport(t *testing.T) {
+	_, canonical := canonicalScene(t)
+	stub, addr := newStubControl(t, canonical)
+	want := session.Selection{
+		SelectedElementIDs: []string{"el-1", "el-2"},
+		Viewport:           &session.Viewport{X: 10, Y: -20, Width: 1000, Height: 700, Zoom: 1.5},
+	}
+	stub.mu.Lock()
+	stub.selectionState = want
+	stub.mu.Unlock()
+
+	got, err := session.NewClient().Selection(t.Context(), makeDesc(canonical, addr, stub.token))
+	if err != nil {
+		t.Fatalf("Selection() populated error: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Selection() = %+v, want %+v", got, want)
+	}
+	_, _, _, auth, origin, cookie := stub.snapshot()
+	if auth != "Bearer "+stub.token {
+		t.Errorf("Authorization = %q, want Bearer token", auth)
+	}
+	if len(origin) != 0 {
+		t.Errorf("Origin sent = %v, want none", origin)
+	}
+	if cookie != "" {
+		t.Errorf("Cookie sent = %q, want none", cookie)
+	}
+
+	// Null viewport with empty slice.
+	stub.mu.Lock()
+	stub.selectionState = session.Selection{SelectedElementIDs: []string{}, Viewport: nil}
+	stub.mu.Unlock()
+	got, err = session.NewClient().Selection(t.Context(), makeDesc(canonical, addr, stub.token))
+	if err != nil {
+		t.Fatalf("Selection() null viewport error: %v", err)
+	}
+	if got.SelectedElementIDs == nil || len(got.SelectedElementIDs) != 0 || got.Viewport != nil {
+		t.Fatalf("Selection() = %+v, want non-nil empty slice and nil viewport", got)
+	}
+}
+
+func TestClientSelectionNormalizesNilSlice(t *testing.T) {
+	_, canonical := canonicalScene(t)
+	stub, addr := newStubControl(t, canonical)
+	stub.mu.Lock()
+	stub.selectionRaw = `{"selectedElementIds":null,"viewport":null}`
+	stub.mu.Unlock()
+
+	got, err := session.NewClient().Selection(t.Context(), makeDesc(canonical, addr, stub.token))
+	if err != nil {
+		t.Fatalf("Selection() error: %v", err)
+	}
+	if got.SelectedElementIDs == nil || len(got.SelectedElementIDs) != 0 || got.Viewport != nil {
+		t.Fatalf("Selection() = %+v, want non-nil empty slice and nil viewport", got)
+	}
+}
+
+func TestClientSelectionErrorsAndNoRedirect(t *testing.T) {
+	_, canonical := canonicalScene(t)
+	stub, addr := newStubControl(t, canonical)
+	client := session.NewClient()
+
+	if _, err := client.Selection(t.Context(), makeDesc(canonical, addr, "wrong")); err == nil {
+		t.Error("Selection(wrong token) error = nil, want error")
+	}
+
+	bad := makeDesc(canonical, addr, stub.token)
+	bad.Addr = "localhost:1234"
+	bad.URL = "http://localhost:1234/"
+	if _, err := client.Selection(t.Context(), bad); err == nil {
+		t.Error("Selection(localhost addr) error = nil, want error")
+	}
+
+	stub.mu.Lock()
+	stub.selectionCode = http.StatusInternalServerError
+	stub.mu.Unlock()
+	if _, err := client.Selection(t.Context(), makeDesc(canonical, addr, stub.token)); err == nil {
+		t.Error("Selection(500) error = nil, want error")
+	}
+
+	stub.mu.Lock()
+	stub.selectionCode = 0
+	stub.malformed = true
+	stub.mu.Unlock()
+	if _, err := client.Selection(t.Context(), makeDesc(canonical, addr, stub.token)); err == nil {
+		t.Error("Selection(malformed) error = nil, want error")
+	}
+
+	stub.mu.Lock()
+	stub.malformed = false
+	stub.redirect = true
+	stub.mu.Unlock()
+	if _, err := client.Selection(t.Context(), makeDesc(canonical, addr, stub.token)); err == nil {
+		t.Error("Selection(redirect) error = nil, want error")
+	}
+	if _, _, redirectHits, _, _, _ := stub.snapshot(); redirectHits != 0 {
+		t.Errorf("redirect followed %d times, want 0", redirectHits)
 	}
 }
 

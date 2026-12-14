@@ -24,6 +24,7 @@ import type { Mock } from "vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CONFLICT_NOTICE_EXIT_MS } from "@/components/ConflictNotice";
 import { ExcalidrawEditor } from "@/components/ExcalidrawEditor";
+import { DEFAULT_SELECTION_DEBOUNCE_MS } from "@/selection/reporter";
 import {
   DEFAULT_CONFLICT_NOTICE_MS,
   DEFAULT_SAVED_SETTLE_MS,
@@ -139,7 +140,10 @@ const remoteScene = {
 };
 
 function stubFetch(): Mock<typeof fetch> {
-  const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
+  const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+    if (input === "/api/selection" && init?.method === "POST") {
+      return new Response(null, { status: 204 });
+    }
     if (init?.method === "PUT") {
       return new Response(JSON.stringify({ status: "ok", revision: 2 }), {
         status: 200,
@@ -165,9 +169,21 @@ function putBodies(fetchMock: Mock<typeof fetch>): PutBody[] {
     .map(([, init]) => JSON.parse(String(init?.body)) as PutBody);
 }
 
+function selectionPosts(fetchMock: Mock<typeof fetch>) {
+  return fetchMock.mock.calls
+    .filter(
+      ([input, init]) => input === "/api/selection" && init?.method === "POST",
+    )
+    .map(
+      ([, init]) => JSON.parse(String(init?.body)) as Record<string, unknown>,
+    );
+}
+
 function getCalls(fetchMock: Mock<typeof fetch>): number {
-  return fetchMock.mock.calls.filter(([, init]) => init?.method !== "PUT")
-    .length;
+  return fetchMock.mock.calls.filter(
+    ([input, init]) =>
+      input === "/api/file" && (init?.method ?? "GET") === "GET",
+  ).length;
 }
 
 function mountEditor(strict = false) {
@@ -1027,6 +1043,83 @@ describe("ExcalidrawEditor sync wiring", () => {
     expect(putBodies(fetchMock)).toHaveLength(2);
     expect(putBodies(fetchMock)[1].baseRevision).toBe(2);
     expect(captured.renders).toBe(rendersBefore);
+  });
+
+  it("posts live selection and viewport without PUTs or Excalidraw re-renders", async () => {
+    vi.useFakeTimers();
+    const { fetchMock } = mountEditor();
+    const scene = await loadInitialData();
+    const appState = scene.appState as AppState;
+    const rendersBefore = captured.renders;
+
+    emitChange(
+      scene.elements,
+      {
+        ...appState,
+        scrollX: -50,
+        scrollY: 25,
+        width: 1000,
+        height: 800,
+        zoom: { value: 2 as AppState["zoom"]["value"] },
+        selectedElementIds: { r1: true },
+      },
+      scene.files,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DEFAULT_SELECTION_DEBOUNCE_MS);
+    });
+
+    expect(putBodies(fetchMock)).toHaveLength(0);
+    expect(captured.renders).toBe(rendersBefore);
+    expect(selectionPosts(fetchMock)).toEqual([
+      {
+        selectedElementIds: ["r1"],
+        viewport: { x: 50, y: -25, width: 500, height: 400, zoom: 2 },
+      },
+    ]);
+  });
+
+  it("reports selection cleanly under StrictMode without extra renders", async () => {
+    vi.useFakeTimers();
+    const { fetchMock, unmount } = mountEditor(true);
+    const scene = await loadInitialData();
+    const appState = scene.appState as AppState;
+    const rendersBefore = captured.renders;
+
+    emitChange(
+      scene.elements,
+      {
+        ...appState,
+        scrollX: 0,
+        scrollY: 0,
+        width: 800,
+        height: 600,
+        zoom: { value: 1 as AppState["zoom"]["value"] },
+        selectedElementIds: { r1: true },
+      },
+      scene.files,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DEFAULT_SELECTION_DEBOUNCE_MS);
+    });
+
+    expect(putBodies(fetchMock)).toHaveLength(0);
+    expect(captured.renders).toBe(rendersBefore);
+    expect(selectionPosts(fetchMock)).toHaveLength(1);
+
+    // Pending selection post is cancelled on unmount.
+    emitChange(
+      scene.elements,
+      { ...appState, selectedElementIds: {} },
+      scene.files,
+    );
+    unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DEFAULT_SELECTION_DEBOUNCE_MS);
+    });
+    expect(selectionPosts(fetchMock)).toHaveLength(1);
   });
 });
 

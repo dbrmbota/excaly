@@ -80,6 +80,19 @@ type Health struct {
 	Tabs     int    `json:"tabs"`
 }
 
+type Viewport struct {
+	X      float64 `json:"x"`
+	Y      float64 `json:"y"`
+	Width  float64 `json:"width"`
+	Height float64 `json:"height"`
+	Zoom   float64 `json:"zoom"`
+}
+
+type Selection struct {
+	SelectedElementIDs []string  `json:"selectedElementIds"`
+	Viewport           *Viewport `json:"viewport"`
+}
+
 type StartFunc func(canonicalPath string) (Descriptor, error)
 
 type AcquireResult struct {
