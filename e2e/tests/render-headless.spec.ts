@@ -1,4 +1,4 @@
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, readdir, readFile, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { chromium } from "@playwright/test";
 import { expect, test } from "./fixtures";
@@ -15,6 +15,28 @@ async function remainingHeadlessProfiles(tempDir: string): Promise<string[]> {
   return entries.filter((name) => name.startsWith("excaly-headless-"));
 }
 
+function quoteShellArg(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+async function resolveHeadlessBrowserPath(tempDir: string): Promise<string> {
+  const executable = chromium.executablePath();
+  expect(path.isAbsolute(executable)).toBe(true);
+  if (process.platform !== "linux") {
+    return executable;
+  }
+  // Ubuntu 24.04 AppArmor blocks unprivileged userns for Playwright's Chromium binary.
+  const wrapperPath = path.join(tempDir, "chromium-no-sandbox.sh");
+  const script = [
+    "#!/bin/sh",
+    `exec ${quoteShellArg(executable)} --no-sandbox "$@"`,
+    "",
+  ].join("\n");
+  await writeFile(wrapperPath, script, "utf8");
+  await chmod(wrapperPath, 0o755);
+  return wrapperPath;
+}
+
 test("headless render exports full PNG with no session and cleans up temp profiles", async ({
   browser,
   createWorkspace,
@@ -23,8 +45,7 @@ test("headless render exports full PNG with no session and cleans up temp profil
     initialContent: buildReferenceScene(),
   });
   const diskBefore = await snapshotDisk(ws.filePath);
-  const browserPath = chromium.executablePath();
-  expect(path.isAbsolute(browserPath)).toBe(true);
+  const browserPath = await resolveHeadlessBrowserPath(ws.tempDir);
 
   const outPng = path.join(ws.tempDir, "no-session.png");
   const report = await runRenderJSON(ws.run, [ws.filePath], outPng, "png", {
@@ -56,8 +77,7 @@ test("headless render falls back on zero-tab session SVG without altering sessio
   expect(healthBefore.tabs).toBe(0);
   const diskBefore = await snapshotDisk(ws.filePath);
 
-  const browserPath = chromium.executablePath();
-  expect(path.isAbsolute(browserPath)).toBe(true);
+  const browserPath = await resolveHeadlessBrowserPath(ws.tempDir);
 
   const outSvg = path.join(ws.tempDir, "zero-tab-box.svg");
   const report = await runRenderJSON(
