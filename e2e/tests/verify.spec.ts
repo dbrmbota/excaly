@@ -2,6 +2,7 @@ import { access, readdir, realpath } from "node:fs/promises";
 import * as path from "node:path";
 import { expect, test } from "./fixtures";
 import { makeRectangleElement, makeScene, makeTextElement } from "./helpers";
+import { validateJSONContract } from "./json-contracts";
 
 interface VerifyReport {
   diagnostics: Array<{
@@ -36,7 +37,9 @@ test("verify reports clean scene identically from file and stdin", async ({
   const fileRes = await ws.run(["verify", ws.filePath, "--json"]);
   expect(fileRes.code).toBe(0);
   expect(fileRes.stderr).toBe("");
-  const fileReport = JSON.parse(fileRes.stdout) as VerifyReport;
+  const fileReportJSON: unknown = JSON.parse(fileRes.stdout);
+  validateJSONContract("verify", fileReportJSON, "excaly verify --json");
+  const fileReport = fileReportJSON as VerifyReport;
   expect(fileReport).toEqual({ diagnostics: [] });
 
   await ws.writeDiskAtomic("{invalid json on disk");
@@ -67,7 +70,9 @@ test("verify reports duplicate-id identically from file and stdin with distinct 
   const fileRes = await ws.run(["verify", ws.filePath, "--json"]);
   expect(fileRes.code).toBe(1);
   expect(fileRes.stderr).toBe("");
-  const fileReport = JSON.parse(fileRes.stdout) as VerifyReport;
+  const fileReportJSON: unknown = JSON.parse(fileRes.stdout);
+  validateJSONContract("verify", fileReportJSON, "excaly verify --json");
+  const fileReport = fileReportJSON as VerifyReport;
   expect(fileReport.diagnostics).toHaveLength(1);
   expect(fileReport.diagnostics[0]).toMatchObject({
     severity: "error",
@@ -109,4 +114,46 @@ test("verify exits 2 on missing path without creating files or registrations", a
   expect(await exists(ws.filePath)).toBe(false);
   expect(await exists(ws.cacheDir)).toBe(false);
   expect(await readdir(ws.dir)).toEqual([".tmp"]);
+});
+
+test("verify JSON contract rejects missing keys, unexpected nested properties and wrong types with field paths", async ({
+  createWorkspace,
+}) => {
+  const ws = await createWorkspace({
+    initialContent: makeScene({
+      elements: [
+        makeRectangleElement("dup-rect", { index: "a0" }),
+        makeRectangleElement("dup-rect", { index: "a1" }),
+      ],
+    }),
+  });
+  const res = await ws.run(["verify", ws.filePath, "--json"]);
+  expect(res.code).toBe(1);
+  expect(res.stderr).toBe("");
+  const parsed: unknown = JSON.parse(res.stdout);
+  const parsedSnapshot = JSON.stringify(parsed);
+  validateJSONContract("verify", parsed, "excaly verify --json");
+  expect(JSON.stringify(parsed)).toBe(parsedSnapshot);
+
+  const missingKey = structuredClone(parsed) as Record<string, unknown>;
+  delete missingKey.diagnostics;
+  expect(() =>
+    validateJSONContract("verify", missingKey, "excaly verify --json"),
+  ).toThrow(/\/diagnostics \(required\)/);
+
+  const unexpectedNested = structuredClone(parsed) as {
+    diagnostics: Array<Record<string, unknown>>;
+  };
+  unexpectedNested.diagnostics[0].extra = true;
+  expect(() =>
+    validateJSONContract("verify", unexpectedNested, "excaly verify --json"),
+  ).toThrow(/\/diagnostics\/0\/extra \(additionalProperties\)/);
+
+  const wrongType = structuredClone(parsed) as {
+    diagnostics: Array<Record<string, unknown>>;
+  };
+  wrongType.diagnostics[0].elementIds = "dup-rect";
+  expect(() =>
+    validateJSONContract("verify", wrongType, "excaly verify --json"),
+  ).toThrow(/\/diagnostics\/0\/elementIds \(type\)/);
 });

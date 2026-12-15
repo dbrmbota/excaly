@@ -1,6 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import type { Page, Request, Response } from "@playwright/test";
 import { expect } from "@playwright/test";
+import { validateJSONContract } from "./json-contracts";
 
 export interface SceneElement {
   id: string;
@@ -248,7 +249,9 @@ export async function runInspectJSON(
   const res = await run(["inspect", ...args, "--json"]);
   expect(res.code, `inspect stderr: ${res.stderr}`).toBe(0);
   expect(res.stderr).toBe("");
-  return JSON.parse(res.stdout) as InspectSummary;
+  const parsed: unknown = JSON.parse(res.stdout);
+  validateJSONContract("inspect", parsed, "excaly inspect --json");
+  return parsed as InspectSummary;
 }
 
 export function makeScene(options: {

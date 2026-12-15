@@ -1,16 +1,21 @@
+import { writeFile } from "node:fs/promises";
+import * as path from "node:path";
 import { expect, test } from "./fixtures";
 import {
   expectFiniteViewport,
+  type InspectSummary,
   makeFreedrawElement,
   makeRectangleElement,
   makeScene,
+  makeTextElement,
   PROMPT_INJECTION_NOTICE,
   runInspectJSON,
   snapshotDisk,
   trackPutRequests,
   waitForEditorReady,
 } from "./helpers";
-import { probeHealth } from "./workspace";
+import { validateJSONContract } from "./json-contracts";
+import { canonicalPath, probeHealth } from "./workspace";
 
 function buildInspectionScene(): string {
   return makeScene({
@@ -59,6 +64,71 @@ function buildInspectionScene(): string {
   });
 }
 
+function buildFrameEdgeScene(): string {
+  const labelId = "orders-label";
+  return makeScene({
+    elements: [
+      makeRectangleElement("orders-frame", {
+        type: "frame",
+        name: "Orders",
+        x: 80,
+        y: 80,
+        width: 500,
+        height: 320,
+        index: "a0",
+      }),
+      makeRectangleElement("orders-box", {
+        x: 140,
+        y: 160,
+        width: 200,
+        height: 120,
+        frameId: "orders-frame",
+        boundElements: [{ id: labelId, type: "text" }],
+        index: "a1",
+      }),
+      makeTextElement(labelId, "API", {
+        x: 220,
+        y: 208,
+        width: 40,
+        height: 25,
+        containerId: "orders-box",
+        frameId: "orders-frame",
+        index: "a2",
+      }),
+      makeRectangleElement("queue", {
+        x: 380,
+        y: 160,
+        width: 140,
+        height: 120,
+        frameId: "orders-frame",
+        index: "a3",
+      }),
+      makeRectangleElement("orders-arrow", {
+        type: "arrow",
+        x: 340,
+        y: 220,
+        width: 40,
+        height: 0,
+        points: [
+          [0, 0],
+          [40, 0],
+        ],
+        startBinding: { elementId: "orders-box" },
+        endBinding: { elementId: "queue" },
+        frameId: "orders-frame",
+        index: "a4",
+      }),
+      makeRectangleElement("outside-box", {
+        x: 700,
+        y: 160,
+        width: 100,
+        height: 100,
+        index: "a5",
+      }),
+    ],
+  });
+}
+
 test("inspect offline reports prompt-injection notice and freehand proximity", async ({
   createWorkspace,
 }) => {
@@ -83,6 +153,132 @@ test("inspect offline reports prompt-injection notice and freehand proximity", a
   expect(stroke.nearby[0].distance).toBeGreaterThan(0);
   expect(stroke.overlaps).not.toContain("decoy");
   expect(stroke.nearby.some((n) => n.id === "decoy")).toBe(false);
+});
+
+test("inspect reports frame-filtered nodes, edges and projected notes", async ({
+  createWorkspace,
+}) => {
+  const ws = await createWorkspace({
+    initialContent: buildFrameEdgeScene(),
+  });
+  const notesFile = path.join(ws.tempDir, "notes.json");
+  await writeFile(
+    notesFile,
+    JSON.stringify({
+      version: 1,
+      filePath: await canonicalPath(ws.filePath),
+      notes: [
+        {
+          id: "note-1",
+          elementIds: ["orders-box", "outside-box", "missing-target"],
+          body: "Rename API to Orders API",
+          createdAt: "2026-01-02T03:04:05Z",
+        },
+      ],
+    }),
+    "utf8",
+  );
+
+  const summary = await runInspectJSON(ws.run, [
+    "--frame",
+    "Orders",
+    "--notes-file",
+    notesFile,
+    ws.filePath,
+  ]);
+  expect(summary.frameFilter).toBe("Orders");
+  expect(summary.counts).toEqual({
+    frames: 1,
+    nodes: 2,
+    edges: 1,
+    freehand: 0,
+  });
+  expect(summary.frames).toHaveLength(1);
+  expect(summary.frames[0].name).toBe("Orders");
+  expect(summary.nodes.map((node) => node.id)).toEqual(["orders-box", "queue"]);
+  expect(summary.nodes[0].label).toBe("API");
+  expect(summary.edges).toHaveLength(1);
+  expect(summary.edges[0]).toMatchObject({
+    id: "orders-arrow",
+    from: "orders-box",
+    to: "queue",
+  });
+  expect(summary.notes).toEqual([
+    {
+      id: "note-1",
+      elementIds: ["orders-box", "outside-box", "missing-target"],
+      body: "Rename API to Orders API",
+      createdAt: "2026-01-02T03:04:05Z",
+      targets: [
+        { id: "orders-box", type: "rectangle", label: "API" },
+        { id: "outside-box", type: "rectangle" },
+      ],
+      unresolvedIds: ["missing-target"],
+      excludedIds: ["outside-box"],
+    },
+  ]);
+});
+
+test("inspect warns and returns notesError instead of notes for a corrupt notes file", async ({
+  createWorkspace,
+}) => {
+  const ws = await createWorkspace({ initialContent: buildInspectionScene() });
+  const notesFile = path.join(ws.tempDir, "corrupt-notes.json");
+  await writeFile(notesFile, "{invalid", "utf8");
+
+  const res = await ws.run([
+    "inspect",
+    ws.filePath,
+    "--json",
+    "--notes-file",
+    notesFile,
+  ]);
+  expect(res.code).toBe(0);
+  expect(res.stderr).toContain("warning: notes unavailable");
+  const parsed: unknown = JSON.parse(res.stdout);
+  validateJSONContract(
+    "inspect",
+    parsed,
+    "excaly inspect --json (corrupt notes)",
+  );
+  const summary = parsed as InspectSummary;
+  expect(summary.notesError).toBe("notes unavailable");
+  expect(summary).not.toHaveProperty("notes");
+});
+
+test("inspect JSON contract rejects invalid notes combinations and nested mutations", async ({
+  createWorkspace,
+}) => {
+  const ws = await createWorkspace({ initialContent: buildInspectionScene() });
+  const base = await runInspectJSON(ws.run, [ws.filePath]);
+
+  const both = structuredClone(base) as unknown as Record<string, unknown>;
+  both.notesError = "notes unavailable";
+  expect(() =>
+    validateJSONContract("inspect", both, "excaly inspect --json"),
+  ).toThrow(/\/ \(oneOf\)/);
+
+  const neither = structuredClone(base) as unknown as Record<string, unknown>;
+  delete neither.notes;
+  expect(() =>
+    validateJSONContract("inspect", neither, "excaly inspect --json"),
+  ).toThrow(/\/ \(oneOf\)/);
+
+  const unexpected = structuredClone(base) as unknown as {
+    nodes: Array<Record<string, unknown>>;
+  };
+  unexpected.nodes[0].extra = true;
+  expect(() =>
+    validateJSONContract("inspect", unexpected, "excaly inspect --json"),
+  ).toThrow(/\/nodes\/0\/extra \(additionalProperties\)/);
+
+  const wrongType = structuredClone(base) as unknown as {
+    counts: Record<string, unknown>;
+  };
+  wrongType.counts.nodes = "3";
+  expect(() =>
+    validateJSONContract("inspect", wrongType, "excaly inspect --json"),
+  ).toThrow(/\/counts\/nodes \(type\)/);
 });
 
 test("inspect --selected tracks browser selection, clears on empty-canvas click, and fails with zero tabs", async ({

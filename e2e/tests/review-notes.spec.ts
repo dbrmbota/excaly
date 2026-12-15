@@ -12,6 +12,7 @@ import {
   trackPutRequests,
   waitForEditorReady,
 } from "./helpers";
+import { validateJSONContract } from "./json-contracts";
 import {
   addNote,
   assertReviewBaselineUnchanged,
@@ -526,9 +527,15 @@ test("confirmed deletion and live CLI clear update the existing event stream", a
       ]);
       expect(clear.code).toBe(0);
       expect(clear.stderr).toBe("");
-      const clearPayload = JSON.parse(clear.stdout) as {
-        notesFile?: unknown;
-        cleared?: unknown;
+      const clearJSON: unknown = JSON.parse(clear.stdout);
+      validateJSONContract(
+        "notes-clear",
+        clearJSON,
+        "excaly notes clear --json",
+      );
+      const clearPayload = clearJSON as {
+        notesFile: string;
+        cleared: number;
       };
       expect(clearPayload.cleared).toBe(1);
       expect(typeof clearPayload.notesFile).toBe("string");

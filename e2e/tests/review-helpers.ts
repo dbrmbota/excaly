@@ -7,6 +7,7 @@ import {
   type PutTracker,
   snapshotDisk,
 } from "./helpers";
+import { validateJSONContract } from "./json-contracts";
 import type { RunOptions, RunResult } from "./workspace";
 
 export interface ReviewNote {
@@ -58,18 +59,20 @@ function parseWaitResult(
 ): ReviewWaitResult {
   expect(result.code, `review wait stderr: ${result.stderr}`).toBe(0);
   expect(result.stderr).toBe("");
-  const parsed = JSON.parse(result.stdout) as Partial<ReviewWaitResult>;
-  expect(parsed.notice).toBe(PROMPT_INJECTION_NOTICE);
-  expect(parsed.file).toBe(fixture.filePath);
-  expect(typeof parsed.verdict).toBe("string");
-  expect(typeof parsed.globalNote).toBe("string");
-  expect(typeof parsed.revision).toBe("number");
-  expect(Number.isInteger(parsed.revision)).toBe(true);
-  expect(Array.isArray(parsed.notes)).toBe(true);
-  expect(Array.isArray(parsed.elements)).toBe(true);
-  expect(Array.isArray(parsed.unresolvedIds)).toBe(true);
-  expect(parsed.contextError).toBeUndefined();
-  return parsed as ReviewWaitResult;
+  const parsed: unknown = JSON.parse(result.stdout);
+  validateJSONContract("review-wait", parsed, "excaly review wait --json");
+  const waitResult = parsed as ReviewWaitResult;
+  expect(waitResult.notice).toBe(PROMPT_INJECTION_NOTICE);
+  expect(waitResult.file).toBe(fixture.filePath);
+  expect(typeof waitResult.verdict).toBe("string");
+  expect(typeof waitResult.globalNote).toBe("string");
+  expect(typeof waitResult.revision).toBe("number");
+  expect(Number.isInteger(waitResult.revision)).toBe(true);
+  expect(Array.isArray(waitResult.notes)).toBe(true);
+  expect(Array.isArray(waitResult.elements)).toBe(true);
+  expect(Array.isArray(waitResult.unresolvedIds)).toBe(true);
+  expect(waitResult.contextError).toBeUndefined();
+  return waitResult;
 }
 
 export interface ReviewWaitRound {
@@ -266,15 +269,17 @@ export async function listNotes(fixture: ReviewFixture): Promise<ReviewNote[]> {
   const res = await fixture.run(["notes", "list", fixture.filePath, "--json"]);
   expect(res.code, `notes list stderr: ${res.stderr}`).toBe(0);
   expect(res.stderr).toBe("");
-  const parsed = JSON.parse(res.stdout) as {
-    notice?: unknown;
-    file?: unknown;
-    notes?: unknown;
+  const parsed: unknown = JSON.parse(res.stdout);
+  validateJSONContract("notes-list", parsed, "excaly notes list --json");
+  const notesList = parsed as {
+    notice: unknown;
+    file: unknown;
+    notes: ReviewNote[];
   };
-  expect(parsed.notice).toBe(PROMPT_INJECTION_NOTICE);
-  expect(parsed.file).toBe(fixture.filePath);
-  expect(Array.isArray(parsed.notes)).toBe(true);
-  return parsed.notes as ReviewNote[];
+  expect(notesList.notice).toBe(PROMPT_INJECTION_NOTICE);
+  expect(notesList.file).toBe(fixture.filePath);
+  expect(Array.isArray(notesList.notes)).toBe(true);
+  return notesList.notes;
 }
 
 export function noteCard(page: Page, noteId: string): Locator {

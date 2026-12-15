@@ -12,6 +12,7 @@ import {
   sampleStaticCanvasColor,
   snapshotDisk,
 } from "./helpers";
+import { validateJSONContract } from "./json-contracts";
 import type { RunOptions, RunResult } from "./workspace";
 
 const PNG_SIGNATURE = Buffer.from([
@@ -238,7 +239,9 @@ export async function runRenderJSON(
   );
   expect(res.code, `render stderr: ${res.stderr}`).toBe(0);
   expect(res.stderr).toBe("");
-  const report = JSON.parse(res.stdout) as Partial<RenderReport>;
+  const parsed: unknown = JSON.parse(res.stdout);
+  validateJSONContract("render", parsed, "excaly render --json");
+  const report = parsed as Partial<RenderReport>;
   expect(report.path).toBe(expectedOutputPath);
   expect(report.format).toBe(expectedFormat);
   expect(typeof report.width).toBe("number");
