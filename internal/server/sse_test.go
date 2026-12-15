@@ -29,6 +29,7 @@ func TestEventsFlushesConnectedFrameImmediately(t *testing.T) {
 	if frame := readSSEFrame(t, reader); frame != ": connected\n" {
 		t.Errorf("first frame = %q, want connected comment", frame)
 	}
+	assertInitialNotesSSE(t, reader)
 }
 
 func TestHeadEventsReturnsHeadersWithoutBlocking(t *testing.T) {
@@ -54,6 +55,7 @@ func TestEventsSendsCompactedSceneEvent(t *testing.T) {
 	resp := openEventStream(t, t.Context(), srv, client.Jar)
 	reader := bufio.NewReader(resp.Body)
 	readSSEFrame(t, reader)
+	assertInitialNotesSSE(t, reader)
 
 	saveDirect(t, file, 1, "{\n  \"type\": \"excalidraw\",\n  \"version\": 2,\n  \"elements\": [{\"id\": \"a\"}]\n}", false)
 	broker.Publish(file.Snapshot())
@@ -85,6 +87,7 @@ func TestEventsSendsInvalidEvent(t *testing.T) {
 	resp := openEventStream(t, t.Context(), srv, client.Jar)
 	reader := bufio.NewReader(resp.Body)
 	readSSEFrame(t, reader)
+	assertInitialNotesSSE(t, reader)
 
 	if err := os.WriteFile(file.TargetPath(), []byte(invalidScene), 0o600); err != nil {
 		t.Fatal(err)
@@ -116,6 +119,7 @@ func TestEventsSendsKeepaliveComments(t *testing.T) {
 	resp := openEventStream(t, t.Context(), srv, client.Jar)
 	reader := bufio.NewReader(resp.Body)
 	readSSEFrame(t, reader)
+	assertInitialNotesSSE(t, reader)
 
 	if frame := readSSEFrame(t, reader); frame != ": keepalive\n" {
 		t.Errorf("frame = %q, want keepalive comment", frame)
@@ -134,9 +138,11 @@ func TestEventsFanOutToClientsAndCancelIndependently(t *testing.T) {
 	respA := openEventStream(t, ctxA, srv, client.Jar)
 	readerA := bufio.NewReader(respA.Body)
 	readSSEFrame(t, readerA)
+	assertInitialNotesSSE(t, readerA)
 	respB := openEventStream(t, t.Context(), srv, client.Jar)
 	readerB := bufio.NewReader(respB.Body)
 	readSSEFrame(t, readerB)
+	assertInitialNotesSSE(t, readerB)
 
 	saveDirect(t, file, 1, validContent, false)
 	broker.Publish(file.Snapshot())
@@ -160,7 +166,9 @@ func TestShutdownClosesOpenStreamsAndServeReturnsNil(t *testing.T) {
 	serveErr := startServing(srv)
 	client := browserClient(t, srv)
 	resp := openEventStream(t, t.Context(), srv, client.Jar)
-	readSSEFrame(t, bufio.NewReader(resp.Body))
+	reader := bufio.NewReader(resp.Body)
+	readSSEFrame(t, reader)
+	assertInitialNotesSSE(t, reader)
 
 	ctx, cancel := context.WithTimeout(t.Context(), sseTimeout)
 	defer cancel()
@@ -202,7 +210,9 @@ func TestTabsTracksLiveSSEConnectionsExcludingHEAD(t *testing.T) {
 	ctxA, cancelA := context.WithCancel(t.Context())
 	defer cancelA()
 	respA := openEventStream(t, ctxA, srv, client.Jar)
-	readSSEFrame(t, bufio.NewReader(respA.Body))
+	readerA := bufio.NewReader(respA.Body)
+	readSSEFrame(t, readerA)
+	assertInitialNotesSSE(t, readerA)
 	waitForTabs(t, srv, 1)
 
 	// Health reports the live tab count.
@@ -217,7 +227,9 @@ func TestTabsTracksLiveSSEConnectionsExcludingHEAD(t *testing.T) {
 	ctxB, cancelB := context.WithCancel(t.Context())
 	defer cancelB()
 	respB := openEventStream(t, ctxB, srv, client.Jar)
-	readSSEFrame(t, bufio.NewReader(respB.Body))
+	readerB := bufio.NewReader(respB.Body)
+	readSSEFrame(t, readerB)
+	assertInitialNotesSSE(t, readerB)
 	waitForTabs(t, srv, 2)
 
 	cancelA()

@@ -46,6 +46,23 @@ func FormatJSON(w io.Writer, s Summary) error {
 		}
 		s.Selection = &sel
 	}
+	if s.NotesError != "" {
+		s.Notes = nil
+	} else if s.Notes == nil {
+		s.Notes = []NoteSummary{}
+	} else {
+		cp := make([]NoteSummary, len(s.Notes))
+		copy(cp, s.Notes)
+		for i := range cp {
+			if cp[i].ElementIDs == nil {
+				cp[i].ElementIDs = []string{}
+			}
+			if cp[i].Targets == nil {
+				cp[i].Targets = []Target{}
+			}
+		}
+		s.Notes = cp
+	}
 
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
@@ -176,6 +193,28 @@ func FormatText(w io.Writer, s Summary) error {
 		}
 	}
 
+	if s.NotesError != "" {
+		fmt.Fprintf(&b, "NotesError: %s\n", strconv.Quote(s.NotesError))
+	} else if len(s.Notes) > 0 {
+		b.WriteString("Notes:\n")
+		for _, n := range s.Notes {
+			fmt.Fprintf(&b, "  - %s targets=[%s]", safeToken(n.ID), formatTokenList(n.ElementIDs))
+			if len(n.Targets) > 0 {
+				fmt.Fprintf(&b, " resolved=[%s]", formatTargetList(n.Targets))
+			}
+			if len(n.UnresolvedIDs) > 0 {
+				fmt.Fprintf(&b, " unresolved=[%s]", formatTokenList(n.UnresolvedIDs))
+			}
+			if len(n.ExcludedIDs) > 0 {
+				fmt.Fprintf(&b, " excluded=[%s]", formatTokenList(n.ExcludedIDs))
+			}
+			if n.CreatedAt != "" {
+				fmt.Fprintf(&b, " createdAt=%s", safeToken(n.CreatedAt))
+			}
+			fmt.Fprintf(&b, " body=%s\n", strconv.Quote(n.Body))
+		}
+	}
+
 	_, err := io.WriteString(w, b.String())
 	return err
 }
@@ -187,6 +226,30 @@ func writeContextAttrs(b *strings.Builder, frameID string, groupIDs []string) {
 	if len(groupIDs) > 0 {
 		fmt.Fprintf(b, " groups=[%s]", formatTokenList(groupIDs))
 	}
+}
+
+func formatTargetList(targets []Target) string {
+	if len(targets) == 0 {
+		return ""
+	}
+	parts := make([]string, len(targets))
+	for i, t := range targets {
+		var sb strings.Builder
+		sb.WriteString(safeToken(t.ID))
+		sb.WriteByte('(')
+		sb.WriteString(safeToken(t.Type))
+		if t.ContainerID != "" {
+			sb.WriteString("->")
+			sb.WriteString(safeToken(t.ContainerID))
+		}
+		if t.Label != "" {
+			sb.WriteByte(':')
+			sb.WriteString(strconv.Quote(t.Label))
+		}
+		sb.WriteByte(')')
+		parts[i] = sb.String()
+	}
+	return strings.Join(parts, ", ")
 }
 
 func formatTokenList(items []string) string {

@@ -155,8 +155,9 @@ func openFSWatcher(cfg watcherConfig, dir string) (fsWatcher, error) {
 
 type watchLoop struct {
 	ctx           context.Context
-	file          *File
-	onChange      func(State)
+	target        string
+	baseName      string
+	onChange      func()
 	cfg           watcherConfig
 	fsw           fsWatcher
 	lastStat      fileStat
@@ -198,13 +199,13 @@ func (l *watchLoop) run() {
 		case <-l.pollTicker.C:
 			l.handlePollTick()
 		case <-coalesce:
-			l.reload()
+			l.fire()
 		}
 	}
 }
 
 func (l *watchLoop) handleFSEvent(ev fsnotify.Event) {
-	if isRelevantEvent(ev, l.file.BaseName()) {
+	if isRelevantEvent(ev, l.baseName) {
 		l.armCoalesce()
 	}
 }
@@ -218,7 +219,7 @@ func (l *watchLoop) handlePollTick() {
 	if l.coalesceArmed {
 		return
 	}
-	if statTarget(l.file.TargetPath()).changedFrom(l.lastStat) {
+	if statTarget(l.target).changedFrom(l.lastStat) {
 		l.armCoalesce()
 	}
 }
@@ -233,12 +234,11 @@ func (l *watchLoop) armCoalesce() {
 	l.coalesceArmed = true
 }
 
-func (l *watchLoop) reload() {
+func (l *watchLoop) fire() {
 	l.coalesceArmed = false
-	l.lastStat = statTarget(l.file.TargetPath())
-	state, changed := l.file.ReloadFromDisk()
-	if changed && l.ctx.Err() == nil && l.onChange != nil {
-		l.onChange(state)
+	l.lastStat = statTarget(l.target)
+	if l.ctx.Err() == nil && l.onChange != nil {
+		l.onChange()
 	}
 }
 
@@ -263,11 +263,12 @@ type Watcher struct {
 	done   chan struct{}
 }
 
-// StartWatcher panics on a nil file and degrades to stat-poll if fsnotify fails.
-// onChange runs on the watcher goroutine and must not block.
-func StartWatcher(ctx context.Context, file *File, onChange func(State), opts ...WatcherOption) *Watcher {
-	if file == nil {
-		panic("sync: StartWatcher requires a non-nil file")
+// StartPathWatcher watches target for path changes, coalescing events and
+// degrading to stat-poll if fsnotify fails. onChange runs on the watcher
+// goroutine and must not block.
+func StartPathWatcher(ctx context.Context, target string, onChange func(), opts ...WatcherOption) *Watcher {
+	if target == "" {
+		panic("sync: StartPathWatcher requires a non-empty target")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -277,19 +278,22 @@ func StartWatcher(ctx context.Context, file *File, onChange func(State), opts ..
 		opt(&cfg)
 	}
 
-	fsw, err := openFSWatcher(cfg, file.Dir())
+	clean := filepath.Clean(target)
+	dir := filepath.Dir(clean)
+	fsw, err := openFSWatcher(cfg, dir)
 	if err != nil {
-		cfg.logger.Warn("fsnotify unavailable; falling back to stat polling", "dir", file.Dir(), "error", err)
+		cfg.logger.Warn("fsnotify unavailable; falling back to stat polling", "dir", dir, "error", err)
 	}
 
 	loopCtx, cancel := context.WithCancel(ctx)
 	loop := &watchLoop{
 		ctx:      loopCtx,
-		file:     file,
+		target:   clean,
+		baseName: filepath.Base(clean),
 		onChange: onChange,
 		cfg:      cfg,
 		fsw:      fsw,
-		lastStat: statTarget(file.TargetPath()),
+		lastStat: statTarget(clean),
 	}
 	w := &Watcher{cancel: cancel, done: make(chan struct{})}
 	go func() {
@@ -298,6 +302,20 @@ func StartWatcher(ctx context.Context, file *File, onChange func(State), opts ..
 		loop.run()
 	}()
 	return w
+}
+
+// StartWatcher panics on a nil file and degrades to stat-poll if fsnotify fails.
+// onChange runs on the watcher goroutine and must not block.
+func StartWatcher(ctx context.Context, file *File, onChange func(State), opts ...WatcherOption) *Watcher {
+	if file == nil {
+		panic("sync: StartWatcher requires a non-nil file")
+	}
+	return StartPathWatcher(ctx, file.TargetPath(), func() {
+		state, changed := file.ReloadFromDisk()
+		if changed && onChange != nil {
+			onChange(state)
+		}
+	}, opts...)
 }
 
 func (w *Watcher) Close() {

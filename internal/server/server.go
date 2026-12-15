@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dbrmbota/excaly/internal/review"
 	"github.com/dbrmbota/excaly/internal/selection"
 	filesync "github.com/dbrmbota/excaly/internal/sync"
 	"github.com/dbrmbota/excaly/web"
@@ -36,6 +37,7 @@ type config struct {
 	keepaliveInterval time.Duration
 	maxBodyBytes      int64
 	testSaveDebounce  time.Duration
+	review            *review.Service
 }
 
 type Option func(*config)
@@ -98,6 +100,12 @@ func WithTestSaveDebounce(d time.Duration) Option {
 	}
 }
 
+func WithReviewService(svc *review.Service) Option {
+	return func(cfg *config) {
+		cfg.review = svc
+	}
+}
+
 func defaultConfig() config {
 	return config{
 		logger:            slog.New(slog.DiscardHandler),
@@ -124,6 +132,8 @@ type Server struct {
 	shuttingDown      bool
 	render            *renderCoordinator
 	selection         *selection.Store
+	review            *review.Service
+	notesWatcher      *filesync.Watcher
 	shutdownReq       chan struct{}
 	shutdownOnce      sync.Once
 }
@@ -165,18 +175,33 @@ func Listen(file *filesync.File, broker *filesync.Broker, opts ...Option) (*Serv
 	}
 
 	addr := ln.Addr().String()
+	var notesWatcher *filesync.Watcher
+	if cfg.review != nil {
+		if err := cfg.review.Store().EnsureDir(); err != nil {
+			cfg.logger.Warn("prepare notes directory", "error", err)
+		}
+		notesWatcher = filesync.StartPathWatcher(
+			context.Background(),
+			cfg.review.Store().Path(),
+			cfg.review.Notify,
+			filesync.WithLogger(cfg.logger),
+		)
+	}
+
 	s := &Server{
-		file:        file,
-		broker:      broker,
-		cfg:         cfg,
-		token:       token,
-		addr:        addr,
-		listener:    ln,
-		sseDone:     make(chan struct{}),
-		newConns:    make(map[net.Conn]struct{}),
-		selection:   selection.NewStore(),
-		render:      newRenderCoordinator(),
-		shutdownReq: make(chan struct{}),
+		file:         file,
+		broker:       broker,
+		cfg:          cfg,
+		token:        token,
+		addr:         addr,
+		listener:     ln,
+		sseDone:      make(chan struct{}),
+		newConns:     make(map[net.Conn]struct{}),
+		selection:    selection.NewStore(),
+		review:       cfg.review,
+		notesWatcher: notesWatcher,
+		render:       newRenderCoordinator(),
+		shutdownReq:  make(chan struct{}),
 	}
 	s.handler = hostCheck(addr)(s.routes())
 	s.httpServer = &http.Server{
@@ -225,9 +250,10 @@ func (s *Server) Serve() error {
 	return err
 }
 
-// Shutdown closes SSE streams before draining; the listener is closed even without Serve.
+// Shutdown stops SSE and review before draining so render tabs report shutting_down rather than disconnect.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.stopSSE()
+	s.closeReview()
 	s.closeUnusedConns()
 	err := s.httpServer.Shutdown(ctx)
 	if closeErr := s.closeListener(); err == nil {
@@ -238,6 +264,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 func (s *Server) Close() error {
 	s.stopSSE()
+	s.closeReview()
 	err := s.httpServer.Close()
 	if closeErr := s.closeListener(); err == nil {
 		err = closeErr
@@ -257,19 +284,35 @@ func (s *Server) routes() http.Handler {
 	})
 }
 
+type notesConfigResponse struct {
+	NotesFile string `json:"notesFile"`
+}
+
+func (s *Server) handleGetNotesConfig(w http.ResponseWriter, _ *http.Request) {
+	if s.review == nil {
+		writeError(w, http.StatusServiceUnavailable, "notes unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, notesConfigResponse{
+		NotesFile: s.review.Store().Path(),
+	})
+}
+
 func (s *Server) controlRoutes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/control/selection", s.handleGetSelection)
+	mux.HandleFunc("GET /api/control/notes/config", s.handleGetNotesConfig)
 	mux.HandleFunc("POST /api/control/shutdown", s.handleShutdown)
 	mux.HandleFunc("POST /api/control/render", s.handleControlRender)
+	mux.HandleFunc("POST /api/control/review/wait", s.handleControlReviewWait)
 	mux.HandleFunc("/", s.handleControlNotFound)
 	return mux
 }
 
 func (s *Server) handleControlNotFound(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
-	case "/api/health", "/api/control/shutdown", "/api/control/selection", "/api/control/render":
+	case "/api/health", "/api/control/shutdown", "/api/control/selection", "/api/control/notes/config", "/api/control/render", "/api/control/review/wait":
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	default:
 		writeError(w, http.StatusNotFound, "not found")
@@ -280,6 +323,11 @@ func (s *Server) browserRoutes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/file", s.handleGetFile)
 	mux.HandleFunc("PUT /api/file", s.handlePutFile)
+	mux.HandleFunc("GET /api/notes", s.handleGetNotes)
+	mux.HandleFunc("POST /api/notes", s.handlePostNotes)
+	mux.HandleFunc("DELETE /api/notes/{id}", s.handleDeleteNote)
+	mux.HandleFunc("/api/notes/{id}", s.handleMethodNotAllowed)
+	mux.HandleFunc("POST /api/review/submit", s.handlePostReviewSubmit)
 	mux.HandleFunc("POST /api/selection", s.handlePostSelection)
 	mux.HandleFunc("GET /api/events", s.handleEvents)
 	mux.HandleFunc("GET /api/render/{id}/input", s.handleRenderInput)
@@ -308,10 +356,19 @@ func (s *Server) handleMethodNotAllowed(w http.ResponseWriter, _ *http.Request) 
 
 func (s *Server) handleAPINotFound(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
-	case "/api/file", "/api/events", "/api/selection":
+	case "/api/file", "/api/events", "/api/selection", "/api/notes", "/api/review/submit":
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	default:
 		writeError(w, http.StatusNotFound, "not found")
+	}
+}
+
+func (s *Server) closeReview() {
+	if s.notesWatcher != nil {
+		s.notesWatcher.Close()
+	}
+	if s.review != nil {
+		s.review.Close()
 	}
 }
 

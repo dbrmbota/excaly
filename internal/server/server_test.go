@@ -13,6 +13,9 @@ import (
 	"testing/fstest"
 	"time"
 
+	"path/filepath"
+
+	"github.com/dbrmbota/excaly/internal/review"
 	"github.com/dbrmbota/excaly/internal/server"
 	filesync "github.com/dbrmbota/excaly/internal/sync"
 )
@@ -194,6 +197,7 @@ func TestEndToEndWatcherBrokerSSE(t *testing.T) {
 	resp := openEventStream(t, t.Context(), srv, client.Jar)
 	reader := bufio.NewReader(resp.Body)
 	readSSEFrame(t, reader)
+	assertInitialNotesSSE(t, reader)
 
 	replaceFile(t, file.TargetPath(), validContent)
 	name, data := parseSSEFrame(readSSEFrame(t, reader))
@@ -266,5 +270,79 @@ func TestShutdownDoesNotWaitForUnusedConnection(t *testing.T) {
 	var netErr net.Error
 	if err == nil || (errors.As(err, &netErr) && netErr.Timeout()) {
 		t.Errorf("unused connection still open after Shutdown: %v", err)
+	}
+}
+
+func TestNotesConfigAuthIsolationAndIdempotentClose(t *testing.T) {
+	t.Setenv("EXCALY_CACHE_DIR", filepath.Join(t.TempDir(), "cache"))
+	file := openFile(t, validScene)
+	store, err := review.NewStore(file.TargetPath(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureDir(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.Path(), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc := review.NewService(store)
+	srv := listen(t, file, newBroker(file), server.WithReviewService(svc))
+
+	assertStatus(t, serve(srv, request(srv, http.MethodGet, "/api/control/notes/config", nil)), http.StatusUnauthorized)
+	assertStatus(t, serve(srv, authorizedRequest(srv, http.MethodGet, "/api/control/notes/config", nil)), http.StatusUnauthorized)
+
+	withOrigin := bearerRequest(srv, http.MethodGet, "/api/control/notes/config", nil)
+	withOrigin.Header.Set("Origin", "http://"+srv.Addr())
+	assertStatus(t, serve(srv, withOrigin), http.StatusForbidden)
+
+	badHost := bearerRequest(srv, http.MethodGet, "/api/control/notes/config", nil)
+	badHost.Host = "evil.example:80"
+	assertStatus(t, serve(srv, badHost), http.StatusForbidden)
+
+	assertStatus(t, serve(srv, bearerRequest(srv, http.MethodPost, "/api/control/notes/config", nil)), http.StatusMethodNotAllowed)
+
+	rec := serve(srv, bearerRequest(srv, http.MethodGet, "/api/control/notes/config", nil))
+	assertStatus(t, rec, http.StatusOK)
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+	var cfg struct {
+		NotesFile string `json:"notesFile"`
+	}
+	decodeJSONString(t, rec.Body.String(), &cfg)
+	if cfg.NotesFile != store.Path() {
+		t.Errorf("notesFile = %q, want %q", cfg.NotesFile, store.Path())
+	}
+
+	healthRec := serve(srv, bearerRequest(srv, http.MethodGet, "/api/health", nil))
+	assertStatus(t, healthRec, http.StatusOK)
+	var healthMap map[string]any
+	decodeJSONString(t, healthRec.Body.String(), &healthMap)
+	if _, hasNotes := healthMap["notesFile"]; hasNotes {
+		t.Errorf("health unexpectedly contains notesFile: %v", healthMap)
+	}
+	assertStatus(t, serve(srv, authorizedRequest(srv, http.MethodGet, "/api/file", nil)), http.StatusOK)
+
+	noSvcSrv, err := server.Listen(file, newBroker(file), server.WithStaticFS(defaultStaticFS()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = noSvcSrv.Close() })
+	assertStatus(t, serve(noSvcSrv, bearerRequest(noSvcSrv, http.MethodGet, "/api/control/notes/config", nil)), http.StatusServiceUnavailable)
+
+	sub, unsub := svc.Subscribe()
+	defer unsub()
+	if err := srv.Shutdown(t.Context()); err != nil {
+		t.Fatalf("Shutdown() error: %v", err)
+	}
+	if _, ok := <-sub; ok {
+		t.Fatal("review service subscriber channel still open after Shutdown")
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Close() after Shutdown = %v", err)
+	}
+	if _, err := svc.Wait(t.Context(), time.Second); !errors.Is(err, review.ErrServiceClosed) {
+		t.Fatalf("Wait after Shutdown = %v, want ErrServiceClosed", err)
 	}
 }

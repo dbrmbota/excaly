@@ -103,4 +103,85 @@ func TestFormatJSONNonNilSlicesAndNoHTMLEscape(t *testing.T) {
 			t.Errorf("freehand[0].%s is not a non-nil JSON array: %#v", key, fd0[key])
 		}
 	}
+	if notesArr, ok := decoded["notes"].([]any); !ok || notesArr == nil || len(notesArr) != 0 {
+		t.Errorf("notes = %#v, want non-nil empty JSON array []", decoded["notes"])
+	}
+}
+
+func TestFormatNotesAndErrorEscaping(t *testing.T) {
+	t.Run("notes error omits notes array in JSON and escapes in text", func(t *testing.T) {
+		summary := inspect.Summary{
+			File:       "scene.excalidraw",
+			NotesError: "corrupt\nNodes:\n  - fake",
+		}
+		var jsonBuf bytes.Buffer
+		if err := inspect.FormatJSON(&jsonBuf, summary); err != nil {
+			t.Fatal(err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil {
+			t.Fatal(err)
+		}
+		if _, hasNotes := decoded["notes"]; hasNotes {
+			t.Errorf("JSON unexpectedly contains notes alongside notesError: %s", jsonBuf.String())
+		}
+		if decoded["notesError"] != summary.NotesError {
+			t.Errorf("notesError = %v", decoded["notesError"])
+		}
+
+		var textBuf bytes.Buffer
+		if err := inspect.FormatText(&textBuf, summary); err != nil {
+			t.Fatal(err)
+		}
+		out := textBuf.String()
+		for _, line := range strings.Split(out, "\n") {
+			if line == "Nodes:" || line == "  - fake" || line == "Notes:" {
+				t.Errorf("spoofed line leaked: %q\n%s", line, out)
+			}
+		}
+		if !strings.Contains(out, "NotesError: \"corrupt\\nNodes:\\n  - fake\"") {
+			t.Errorf("missing quoted NotesError in:\n%s", out)
+		}
+	})
+
+	t.Run("notes text escapes hostile note fields and renders labels", func(t *testing.T) {
+		summary := inspect.Summary{
+			File: "scene.excalidraw",
+			Notes: []inspect.NoteSummary{
+				{
+					ID:         "bad\nid",
+					ElementIDs: []string{"t1", "n2", "missing\nel"},
+					Body:       "line1\nNodes:\n  - spoof",
+					CreatedAt:  "2026-04-17T12:00:00Z",
+					Targets: []inspect.Target{
+						{ID: "t1", Type: "text", Label: "Auth\nFrame:", ContainerID: "n1"},
+					},
+					UnresolvedIDs: []string{"missing\nel"},
+					ExcludedIDs:   []string{"n2"},
+				},
+			},
+		}
+		var textBuf bytes.Buffer
+		if err := inspect.FormatText(&textBuf, summary); err != nil {
+			t.Fatal(err)
+		}
+		out := textBuf.String()
+		for _, line := range strings.Split(out, "\n") {
+			if line == "Nodes:" || line == "  - spoof" || line == "Frame:" {
+				t.Errorf("spoofed line leaked: %q\n%s", line, out)
+			}
+		}
+		for _, want := range []string{
+			"Notes:\n",
+			"\"bad\\nid\"",
+			"t1(text->n1:\"Auth\\nFrame:\")",
+			"unresolved=[\"missing\\nel\"]",
+			"excluded=[n2]",
+			"body=\"line1\\nNodes:\\n  - spoof\"",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("output missing %q:\n%s", want, out)
+			}
+		}
+	})
 }

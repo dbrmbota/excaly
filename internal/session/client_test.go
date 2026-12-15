@@ -18,28 +18,31 @@ import (
 )
 
 type stubControl struct {
-	srv            *httptest.Server
-	closeOnce      sync.Once
-	mu             sync.Mutex
-	canonical      string
-	token          string
-	revision       int64
-	tabs           int
-	healthFilePath string
-	shutdownCode   int
-	selectionCode  int
-	selectionRaw   string
-	selectionState session.Selection
-	malformed      bool
-	redirect       bool
-	delay          time.Duration
-	healthHits     int
-	shutdownHits   int
-	redirectHits   int
-	lastAuth       string
-	lastOrigin     []string
-	lastCookie     string
-	renderHandler  http.HandlerFunc
+	srv               *httptest.Server
+	closeOnce         sync.Once
+	mu                sync.Mutex
+	canonical         string
+	token             string
+	revision          int64
+	tabs              int
+	healthFilePath    string
+	shutdownCode      int
+	selectionCode     int
+	selectionRaw      string
+	selectionState    session.Selection
+	malformed         bool
+	redirect          bool
+	delay             time.Duration
+	healthHits        int
+	shutdownHits      int
+	redirectHits      int
+	lastAuth          string
+	lastOrigin        []string
+	lastCookie        string
+	notesFile         string
+	notesConfigErr    int
+	renderHandler     http.HandlerFunc
+	waitReviewHandler http.HandlerFunc
 }
 
 func newStubControl(t *testing.T, canonical string) (*stubControl, string) {
@@ -137,6 +140,40 @@ func (s *stubControl) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeStubJSON(w, code, map[string]string{"status": "shutting_down"})
+	case "/api/control/notes/config":
+		s.mu.Lock()
+		noFollow := s.redirect
+		malformed := s.malformed
+		code := s.notesConfigErr
+		notesFile := s.notesFile
+		token := s.token
+		s.mu.Unlock()
+		if noFollow {
+			http.Redirect(w, r, "/api/health2", http.StatusTemporaryRedirect)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			writeStubJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		if malformed {
+			_, _ = fmt.Fprint(w, "{")
+			return
+		}
+		if code != 0 && code != http.StatusOK {
+			writeStubJSON(w, code, map[string]string{"error": "notes config error"})
+			return
+		}
+		writeStubJSON(w, http.StatusOK, session.NotesConfig{NotesFile: notesFile})
+	case "/api/control/review/wait":
+		s.mu.Lock()
+		waitHandler := s.waitReviewHandler
+		s.mu.Unlock()
+		if waitHandler == nil {
+			writeStubJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return
+		}
+		waitHandler(w, r)
 	case "/api/control/render":
 		s.mu.Lock()
 		handler := s.renderHandler
@@ -155,6 +192,12 @@ func (s *stubControl) setRenderHandler(handler http.HandlerFunc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.renderHandler = handler
+}
+
+func (s *stubControl) setWaitReviewHandler(handler http.HandlerFunc) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.waitReviewHandler = handler
 }
 
 func writeStubJSON(w http.ResponseWriter, code int, body any) {
@@ -467,11 +510,15 @@ func TestClientSelectionErrorsAndNoRedirect(t *testing.T) {
 
 func TestDefaultSessionsDir(t *testing.T) {
 	t.Setenv("EXCALY_CACHE_DIR", "/tmp/excaly-test-cache")
+	root, err := paths.CacheRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
 	dir, err := session.DefaultSessionsDir()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := filepath.Join("/tmp/excaly-test-cache", "sessions"); dir != want {
+	if want := filepath.Join(root, "sessions"); dir != want {
 		t.Errorf("DefaultSessionsDir() = %q, want %q", dir, want)
 	}
 
@@ -480,11 +527,68 @@ func TestDefaultSessionsDir(t *testing.T) {
 	if err != nil {
 		t.Skipf("UserCacheDir unavailable: %v", err)
 	}
+	root, err = paths.CacheRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
 	dir, err = session.DefaultSessionsDir()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := filepath.Join(cache, "excaly", "sessions"); dir != want {
-		t.Errorf("DefaultSessionsDir() = %q, want %q", dir, want)
+	if want := filepath.Join(cache, "excaly", "sessions"); dir != want || dir != filepath.Join(root, "sessions") {
+		t.Errorf("DefaultSessionsDir() = %q, want %q (root %q)", dir, want, root)
+	}
+}
+
+func TestClientNotesConfig(t *testing.T) {
+	canonical := "/tmp/scene.excalidraw"
+	stub, addr := newStubControl(t, canonical)
+	stub.notesFile = "/tmp/cache/notes/abc.json"
+	client := session.NewClient()
+	desc := makeDesc(canonical, addr, stub.token)
+
+	cfg, err := client.NotesConfig(t.Context(), desc)
+	if err != nil {
+		t.Fatalf("NotesConfig() error: %v", err)
+	}
+	if cfg.NotesFile != stub.notesFile {
+		t.Errorf("NotesFile = %q, want %q", cfg.NotesFile, stub.notesFile)
+	}
+	if stub.lastAuth != "Bearer "+stub.token || len(stub.lastOrigin) != 0 || stub.lastCookie != "" {
+		t.Errorf("control headers auth=%q origin=%v cookie=%q", stub.lastAuth, stub.lastOrigin, stub.lastCookie)
+	}
+
+	stub.mu.Lock()
+	stub.notesFile = ""
+	stub.mu.Unlock()
+	if _, err := client.NotesConfig(t.Context(), desc); err == nil {
+		t.Error("NotesConfig(empty notesFile) = nil, want error")
+	}
+
+	stub.mu.Lock()
+	stub.notesFile = "/tmp/cache/notes/abc.json"
+	stub.notesConfigErr = http.StatusServiceUnavailable
+	stub.mu.Unlock()
+	if _, err := client.NotesConfig(t.Context(), desc); err == nil {
+		t.Error("NotesConfig(503) = nil, want error")
+	}
+
+	stub.mu.Lock()
+	stub.notesConfigErr = 0
+	stub.malformed = true
+	stub.mu.Unlock()
+	if _, err := client.NotesConfig(t.Context(), desc); err == nil {
+		t.Error("NotesConfig(malformed) = nil, want error")
+	}
+
+	stub.mu.Lock()
+	stub.malformed = false
+	stub.redirect = true
+	stub.mu.Unlock()
+	if _, err := client.NotesConfig(t.Context(), desc); err == nil {
+		t.Error("NotesConfig(redirect) = nil, want error")
+	}
+	if _, _, redirectHits, _, _, _ := stub.snapshot(); redirectHits != 0 {
+		t.Errorf("redirectHits = %d, want 0", redirectHits)
 	}
 }

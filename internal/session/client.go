@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -67,6 +68,25 @@ func (c *Client) Selection(ctx context.Context, desc Descriptor) (Selection, err
 		sel.SelectedElementIDs = []string{}
 	}
 	return sel, nil
+}
+
+func (c *Client) NotesConfig(ctx context.Context, desc Descriptor) (NotesConfig, error) {
+	resp, err := c.do(ctx, desc, http.MethodGet, "/api/control/notes/config")
+	if err != nil {
+		return NotesConfig{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return NotesConfig{}, fmt.Errorf("session: notes config status %d", resp.StatusCode)
+	}
+	var cfg NotesConfig
+	if err := json.NewDecoder(resp.Body).Decode(&cfg); err != nil {
+		return NotesConfig{}, fmt.Errorf("session: decode notes config: %w", err)
+	}
+	if cfg.NotesFile == "" {
+		return NotesConfig{}, errors.New("session: notes config notesFile is empty")
+	}
+	return cfg, nil
 }
 
 func (c *Client) Shutdown(ctx context.Context, desc Descriptor) error {

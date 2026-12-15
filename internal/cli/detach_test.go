@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -87,6 +88,7 @@ func TestDetachChildArgsForwarding(t *testing.T) {
 		{"port", openOptions{port: 3001}, []string{"open", "a.excalidraw", "--no-open", "--port=3001"}},
 		{"dev", openOptions{dev: true}, []string{"open", "a.excalidraw", "--no-open", "--dev"}},
 		{"port and dev", openOptions{port: 3001, dev: true}, []string{"open", "a.excalidraw", "--no-open", "--port=3001", "--dev"}},
+		{"notes-file", openOptions{hasNotesFile: true, notesFile: "/tmp/n.json"}, []string{"open", "a.excalidraw", "--no-open", "--notes-file=/tmp/n.json"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -492,5 +494,76 @@ func TestReadDetachHandshakeDirect(t *testing.T) {
 	_, err := readDetachHandshake(context.Background(), pr, 50*time.Millisecond)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("blocked pipe error = %v, want DeadlineExceeded", err)
+	}
+}
+
+func TestDetachFastPathAndChildReuseNotesConfig(t *testing.T) {
+	isolateCacheDir(t)
+	scene := openTestScenePath(t)
+	notesDir := t.TempDir()
+	notesA := filepath.Join(notesDir, "a.json")
+	notesB := filepath.Join(notesDir, "b.json")
+
+	run := startOpenRun(t, newRootCmd(BuildInfo{}, openTestDeps(&fakeBrowser{})), "open", scene, "--notes-file", notesA, "--no-open")
+	authURL := run.authURL(t)
+	defer func() { _ = run.stop(t) }()
+
+	calls := 0
+	fbFastBad := &fakeBrowser{}
+	depsFastBad := openTestDeps(fbFastBad)
+	depsFastBad.launchDetached = func(_ context.Context, _ string, _ openOptions) (detachLaunch, error) {
+		calls++
+		return detachLaunch{}, errors.New("must not spawn")
+	}
+	out, _, err := executeCLISync(t, depsFastBad, "open", scene, "--detach", "--notes-file", notesB)
+	if err == nil || !strings.Contains(err.Error(), "--notes-file") {
+		t.Fatalf("fast-path notes mismatch error = %v, want --notes-file error", err)
+	}
+	if calls != 0 || strings.TrimSpace(out) != "" || len(fbFastBad.openedURLs()) != 0 {
+		t.Errorf("fast-path mismatch calls=%d out=%q urls=%v", calls, out, fbFastBad.openedURLs())
+	}
+
+	fbFastGood := &fakeBrowser{}
+	depsFastGood := openTestDeps(fbFastGood)
+	depsFastGood.launchDetached = depsFastBad.launchDetached
+	out, _, err = executeCLISync(t, depsFastGood, "open", scene, "--detach", "--notes-file", notesA)
+	if err != nil || strings.TrimSpace(out) != authURL {
+		t.Fatalf("fast-path match = %q, %v; want %q, nil", out, err, authURL)
+	}
+	if calls != 0 {
+		t.Errorf("fast-path match spawned child %d times", calls)
+	}
+
+	childOutBad := &fakeChildOut{}
+	depsChildBad := openTestDeps(&fakeBrowser{})
+	depsChildBad.closeChildOut = childOutBad.close
+	t.Setenv(detachChildEnv, "1")
+	outBad, _, errBad := executeCLISync(t, depsChildBad, "open", scene, "--no-open", "--notes-file", notesB)
+	if errBad == nil || !strings.Contains(errBad.Error(), "--notes-file") {
+		t.Fatalf("child reuse mismatch error = %v, want --notes-file error", errBad)
+	}
+	var hsBad detachHandshake
+	if jsonErr := json.Unmarshal([]byte(strings.TrimSpace(outBad)), &hsBad); jsonErr != nil {
+		t.Fatalf("child mismatch stdout %q: %v", outBad, jsonErr)
+	}
+	if hsBad.Error == "" || hsBad.URL != "" {
+		t.Errorf("child mismatch handshake = %+v, want error without url", hsBad)
+	}
+	if childOutBad.count() == 0 {
+		t.Error("closeChildOut not called on child mismatch")
+	}
+
+	childOutGood := &fakeChildOut{}
+	depsChildGood := openTestDeps(&fakeBrowser{})
+	depsChildGood.closeChildOut = childOutGood.close
+	t.Setenv(detachChildEnv, "1")
+	childGood := startOpenRun(t, newRootCmd(BuildInfo{}, depsChildGood), "open", scene, "--no-open", "--notes-file", notesA)
+	hsGood := childHandshakeLine(t, childGood)
+	if !hsGood.Reused || hsGood.Error != "" || hsGood.URL != authURL {
+		t.Fatalf("child match handshake = %+v, want reused %q", hsGood, authURL)
+	}
+	waitForChildOut(t, childOutGood)
+	if err := waitOpenRunDone(t, childGood); err != nil {
+		t.Fatalf("child match exit = %v, want nil", err)
 	}
 }

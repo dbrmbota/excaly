@@ -25,6 +25,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/dbrmbota/excaly/internal/review"
 	"github.com/dbrmbota/excaly/internal/server"
 	"github.com/dbrmbota/excaly/internal/session"
 )
@@ -851,5 +852,105 @@ func TestOpenRecoversStaleDescriptor(t *testing.T) {
 	}
 	if info, err := os.Stat(descPath); err != nil || info.Size() != 0 {
 		t.Errorf("descriptor after stop size/err = %v/%v, want 0/nil", info, err)
+	}
+}
+
+func TestOpenNotesFileValidationAndUnreadableIsolation(t *testing.T) {
+	isolateCacheDir(t)
+
+	missingDiagram := openTestMissingScenePath(t)
+	fb := &fakeBrowser{}
+	for _, bad := range []string{"", "   ", filepath.Join(t.TempDir(), "missing", "notes.json"), missingDiagram} {
+		_, _, err := executeCLISync(t, openTestDeps(fb), "open", missingDiagram, "--notes-file="+bad, "--no-open")
+		if err == nil {
+			t.Errorf("open --notes-file=%q error = nil, want error", bad)
+		}
+		assertNotCreated(t, missingDiagram)
+		if len(fb.openedURLs()) != 0 {
+			t.Errorf("browser opened on invalid --notes-file=%q", bad)
+		}
+	}
+
+	scene := openTestScenePath(t)
+	notesOverride := filepath.Join(t.TempDir(), "custom-notes.json")
+	if err := os.WriteFile(notesOverride, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg, canonical, descPath := descriptorPathForScene(t, scene)
+	pinned, err := review.NewStore(canonical, notesOverride)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	run := startOpenRun(t, newRootCmd(BuildInfo{}, openTestDeps(&fakeBrowser{})), "open", scene, "--notes-file", notesOverride, "--no-open")
+	authURL := run.authURL(t)
+	defer func() { _ = run.stop(t) }()
+
+	rawDesc, err := os.ReadFile(descPath) //nolint:gosec // G304: test reads its own descriptor
+	if err != nil {
+		t.Fatal(err)
+	}
+	var descMap map[string]any
+	if err := json.Unmarshal(rawDesc, &descMap); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasNotes := descMap["notesFile"]; hasNotes {
+		t.Errorf("descriptor unexpectedly contains notesFile: %s", rawDesc)
+	}
+
+	desc, health, err := reg.Lookup(t.Context(), scene)
+	if err != nil || health.Status != "ok" {
+		t.Fatalf("Lookup = %+v, %v", health, err)
+	}
+	cfg, err := session.NewClient().NotesConfig(t.Context(), desc)
+	if err != nil {
+		t.Fatalf("NotesConfig() error: %v", err)
+	}
+	if cfg.NotesFile != pinned.Path() {
+		t.Errorf("NotesConfig = %q, want %q", cfg.NotesFile, pinned.Path())
+	}
+
+	client := openTestBrowserClient(t, authURL)
+	status, body := openTestGet(t, client, openTestBase(authURL)+"api/file")
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/file = %d %q, want 200", status, body)
+	}
+	assertOpenTestFileOK(t, body, 1)
+}
+
+func TestOpenForegroundReuseNotesConfigMatching(t *testing.T) {
+	isolateCacheDir(t)
+	scene := openTestScenePath(t)
+	notesDir := t.TempDir()
+	notesA := filepath.Join(notesDir, "a.json")
+	notesB := filepath.Join(notesDir, "b.json")
+
+	run := startOpenRun(t, newRootCmd(BuildInfo{}, openTestDeps(&fakeBrowser{})), "open", scene, "--notes-file", notesA, "--no-open")
+	authURL := run.authURL(t)
+	defer func() { _ = run.stop(t) }()
+
+	fbNoFlag := &fakeBrowser{}
+	out, _, err := executeCLISync(t, openTestDeps(fbNoFlag), "open", scene, "--no-open")
+	if err != nil || strings.TrimSpace(out) != authURL {
+		t.Fatalf("reuse without --notes-file = %q, %v; want %q, nil", out, err, authURL)
+	}
+
+	linkDir := filepath.Join(t.TempDir(), "notes-link")
+	if err := os.Symlink(notesDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	fbAlias := &fakeBrowser{}
+	out, _, err = executeCLISync(t, openTestDeps(fbAlias), "open", scene, "--notes-file", filepath.Join(linkDir, "a.json"), "--no-open")
+	if err != nil || strings.TrimSpace(out) != authURL {
+		t.Fatalf("reuse with matching alias = %q, %v; want %q, nil", out, err, authURL)
+	}
+
+	fbBad := &fakeBrowser{}
+	out, _, err = executeCLISync(t, openTestDeps(fbBad), "open", scene, "--notes-file", notesB)
+	if err == nil || !strings.Contains(err.Error(), "--notes-file") {
+		t.Fatalf("reuse mismatch error = %v, want --notes-file mismatch", err)
+	}
+	if strings.TrimSpace(out) != "" || len(fbBad.openedURLs()) != 0 {
+		t.Errorf("mismatch printed/opened %q / %v, want empty/none", out, fbBad.openedURLs())
 	}
 }

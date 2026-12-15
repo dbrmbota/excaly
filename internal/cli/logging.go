@@ -55,14 +55,11 @@ func NewLoggerFromEnv(w io.Writer, filePath string) (*slog.Logger, error) {
 }
 
 func defaultLogDir() (string, error) {
-	if dir := os.Getenv("EXCALY_CACHE_DIR"); dir != "" {
-		return filepath.Join(dir, "logs"), nil
-	}
-	cache, err := os.UserCacheDir()
+	root, err := paths.CacheRoot()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(cache, "excaly", "logs"), nil
+	return filepath.Join(root, "logs"), nil
 }
 
 func childLogPath(filePath string) (string, error) {

@@ -752,3 +752,31 @@ func (f failingListener) Close() error              { return nil }
 func (f failingListener) Addr() net.Addr {
 	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
 }
+
+func TestHeadlessExcludesNotesConfigRoute(t *testing.T) {
+	srv := listenTestHeadless(t, t.Context(), testHeadlessPayload(render.FormatPNG), testHeadlessAssets())
+	client := newBootstrappedClient(t, srv)
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/control/notes/config"},
+		{http.MethodPost, "/api/control/review/wait"},
+		{http.MethodGet, "/api/notes"},
+		{http.MethodPost, "/api/review/submit"},
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), tc.method, "http://"+srv.addr+tc.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", "http://"+srv.addr)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s on headless: %v", tc.method, tc.path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("headless %s %s status = %d, want 404", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+}

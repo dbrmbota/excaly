@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	stdsync "sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -387,4 +388,161 @@ func TestWatcherEmitsNoCallbacksAfterClose(t *testing.T) {
 	if got := len(rec.snapshot()); got != countAtClose {
 		t.Fatalf("callbacks after Close: %d, want %d", got, countAtClose)
 	}
+}
+
+func waitForCountAtLeast(t *testing.T, count *atomic.Int32, want int32) {
+	t.Helper()
+	deadline := time.Now().Add(watcherWaitTimeout)
+	for count.Load() < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for callback count >= %d (got %d)", want, count.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func requireCountUnchanged(t *testing.T, count *atomic.Int32, want int32, window time.Duration) {
+	t.Helper()
+	time.Sleep(window)
+	if got := count.Load(); got != want {
+		t.Fatalf("callback count = %d, want %d", got, want)
+	}
+}
+
+func TestPathWatcherDetectsReplacement(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "notes.json")
+	writeFile(t, target, `{"v":1}`, 0o600)
+
+	var calls atomic.Int32
+	w := filesync.StartPathWatcher(context.Background(), target, func() { calls.Add(1) }, filesync.WithPollInterval(time.Hour))
+	t.Cleanup(w.Close)
+
+	if err := atomicfile.Write(context.Background(), target, []byte(`{"v":2}`), 0o600); err != nil {
+		t.Fatalf("atomicfile.Write: %v", err)
+	}
+	waitForCountAtLeast(t, &calls, 1)
+}
+
+func TestPathWatcherDetectsRemovalAndRecreation(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "notes.json")
+	writeFile(t, target, `{"v":1}`, 0o600)
+
+	var calls atomic.Int32
+	w := filesync.StartPathWatcher(context.Background(), target, func() { calls.Add(1) }, filesync.WithPollInterval(time.Hour))
+	t.Cleanup(w.Close)
+
+	if err := os.Remove(target); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	waitForCountAtLeast(t, &calls, 1)
+	afterRemove := calls.Load()
+
+	if err := os.WriteFile(target, []byte(`{"v":2}`), 0o600); err != nil {
+		t.Fatalf("WriteFile(recreate): %v", err)
+	}
+	waitForCountAtLeast(t, &calls, afterRemove+1)
+}
+
+func TestPathWatcherIgnoresUnrelatedAndTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "notes.json")
+
+	var calls atomic.Int32
+	w := filesync.StartPathWatcher(context.Background(), target, func() { calls.Add(1) }, filesync.WithPollInterval(time.Hour))
+	t.Cleanup(w.Close)
+
+	for _, name := range []string{"other.json", "notes.json.lock", atomicfile.TempFilePrefix + "123"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", name, err)
+		}
+	}
+	requireCountUnchanged(t, &calls, 0, watcherQuietWindow)
+}
+
+func TestPathWatcherCoalescesBurstWrites(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "notes.json")
+	writeFile(t, target, "0", 0o600)
+
+	var calls atomic.Int32
+	w := filesync.StartPathWatcher(
+		context.Background(),
+		target,
+		func() { calls.Add(1) },
+		filesync.WithPollInterval(time.Hour),
+		filesync.WithCoalesceDelay(100*time.Millisecond),
+	)
+	t.Cleanup(w.Close)
+
+	for i := 1; i <= 5; i++ {
+		if err := os.WriteFile(target, []byte{byte('0' + i)}, 0o600); err != nil {
+			t.Fatalf("WriteFile(%d): %v", i, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	waitForCountAtLeast(t, &calls, 1)
+	requireCountUnchanged(t, &calls, 1, watcherQuietWindow)
+}
+
+func TestPathWatcherAbsentDirectoryFallsBackToPolling(t *testing.T) {
+	missingDir := filepath.Join(t.TempDir(), "missing", "notes")
+	target := filepath.Join(missingDir, "notes.json")
+
+	var calls atomic.Int32
+	w := filesync.StartPathWatcher(
+		context.Background(),
+		target,
+		func() { calls.Add(1) },
+		filesync.WithPollInterval(15*time.Millisecond),
+		filesync.WithCoalesceDelay(5*time.Millisecond),
+	)
+	t.Cleanup(w.Close)
+
+	requireCountUnchanged(t, &calls, 0, 60*time.Millisecond)
+	if err := os.MkdirAll(missingDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	requireCountUnchanged(t, &calls, 0, 60*time.Millisecond)
+
+	if err := os.WriteFile(target, []byte(`{"v":1}`), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	waitForCountAtLeast(t, &calls, 1)
+}
+
+func TestPathWatcherCloseIsIdempotentAndEmitsNoCallbacksAfterClose(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "notes.json")
+	writeFile(t, target, "1", 0o600)
+
+	var calls atomic.Int32
+	w := filesync.StartPathWatcher(context.Background(), target, func() { calls.Add(1) }, filesync.WithPollInterval(time.Hour))
+	w.Close()
+	w.Close()
+	atClose := calls.Load()
+
+	if err := os.WriteFile(target, []byte("2"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	requireCountUnchanged(t, &calls, atClose, watcherQuietWindow)
+}
+
+func TestPathWatcherPreCancelledContextStopsWithoutCallbacks(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "notes.json")
+	writeFile(t, target, "1", 0o600)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var calls atomic.Int32
+	w := filesync.StartPathWatcher(ctx, target, func() { calls.Add(1) }, filesync.WithPollInterval(time.Hour))
+	t.Cleanup(w.Close)
+	w.Wait()
+
+	if err := os.WriteFile(target, []byte("2"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	requireCountUnchanged(t, &calls, 0, watcherQuietWindow)
 }

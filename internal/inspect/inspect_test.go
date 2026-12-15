@@ -313,3 +313,174 @@ func TestInspectSelectedExpansion(t *testing.T) {
 		}
 	})
 }
+
+func TestSummarizeTargets(t *testing.T) {
+	targets, unresolved, err := inspect.SummarizeTargets(
+		[]byte(richSceneJSON),
+		[]string{"t1", "n1", "t1", "t2", "f1", "e1", "t-standalone", "missing-1", " ", "missing-1"},
+	)
+	if err != nil {
+		t.Fatalf("SummarizeTargets() error: %v", err)
+	}
+	wantTargets := []inspect.Target{
+		{ID: "t1", Type: "text", Label: "Login", ContainerID: "n1"},
+		{ID: "n1", Type: "rectangle", Label: "Login\nService"},
+		{ID: "t2", Type: "text", Label: "Token Store", ContainerID: "n2"},
+		{ID: "f1", Type: "frame", Label: " Auth Flow "},
+		{ID: "e1", Type: "arrow", Label: "issues"},
+		{ID: "t-standalone", Type: "text", Label: "Orphan note"},
+	}
+	if !reflect.DeepEqual(targets, wantTargets) {
+		t.Fatalf("targets = %+v, want %+v", targets, wantTargets)
+	}
+	if !reflect.DeepEqual(unresolved, []string{"missing-1"}) {
+		t.Fatalf("unresolved = %v, want [missing-1]", unresolved)
+	}
+
+	deletedScene := "{\"elements\":[{\"id\":\"del-1\",\"type\":\"rectangle\",\"isDeleted\":true}]}"
+	targets, unresolved, err = inspect.SummarizeTargets([]byte(deletedScene), []string{"del-1"})
+	if err != nil {
+		t.Fatalf("SummarizeTargets(deleted) error: %v", err)
+	}
+	if len(targets) != 0 || !reflect.DeepEqual(unresolved, []string{"del-1"}) {
+		t.Fatalf("deleted target result = %+v, %v; want empty targets, [del-1]", targets, unresolved)
+	}
+
+	targets, unresolved, err = inspect.SummarizeTargets([]byte("{"), []string{"a", "a", "b"})
+	if err == nil {
+		t.Fatal("SummarizeTargets(invalid) error = nil, want error")
+	}
+	if len(targets) != 0 || !reflect.DeepEqual(unresolved, []string{"a", "b"}) {
+		t.Fatalf("invalid scene targets=%+v unresolved=%v, want empty and [a b]", targets, unresolved)
+	}
+}
+
+func TestInspectBytesNotesFilteringAndErrors(t *testing.T) {
+	notes := []inspect.NoteInput{
+		{
+			ID:         "note-folded",
+			ElementIDs: []string{"t1", "n1", "n3", "missing-1"},
+			Body:       "check auth and billing link",
+			CreatedAt:  "2026-04-17T12:00:00Z",
+		},
+		{
+			ID:         "note-billing-only",
+			ElementIDs: []string{"n3", "fd2"},
+			Body:       "billing image",
+			CreatedAt:  "2026-04-17T12:01:00Z",
+		},
+		{
+			ID:         "note-edge",
+			ElementIDs: []string{"e2", "n1"},
+			Body:       "cross-frame arrow",
+			CreatedAt:  "2026-04-17T12:02:00Z",
+		},
+		{
+			ID:         "note-missing-only",
+			ElementIDs: []string{"gone"},
+			Body:       "orphan note",
+			CreatedAt:  "2026-04-17T12:03:00Z",
+		},
+	}
+
+	t.Run("unfiltered shows all notes and keeps scene counts", func(t *testing.T) {
+		base, err := inspect.InspectBytes([]byte(richSceneJSON), inspect.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := inspect.InspectBytes([]byte(richSceneJSON), inspect.Options{Notes: notes})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Counts != base.Counts {
+			t.Fatalf("Counts changed: %+v != %+v", s.Counts, base.Counts)
+		}
+		if len(s.Notes) != len(notes) {
+			t.Fatalf("len(Notes) = %d, want %d", len(s.Notes), len(notes))
+		}
+		if !reflect.DeepEqual(s.Notes[0].UnresolvedIDs, []string{"missing-1"}) || len(s.Notes[0].ExcludedIDs) != 0 {
+			t.Errorf("Notes[0] unresolved/excluded = %v / %v", s.Notes[0].UnresolvedIDs, s.Notes[0].ExcludedIDs)
+		}
+		if !reflect.DeepEqual(s.Notes[3].UnresolvedIDs, []string{"gone"}) || len(s.Notes[3].Targets) != 0 {
+			t.Errorf("Notes[3] = %+v", s.Notes[3])
+		}
+	})
+
+	t.Run("frame filter folds bound text, includes once, distinguishes excluded vs missing", func(t *testing.T) {
+		s, err := inspect.InspectBytes([]byte(richSceneJSON), inspect.Options{
+			Frame: "Auth Flow",
+			Notes: notes,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Counts != (inspect.Counts{Frames: 1, Nodes: 2, Edges: 2, Freehand: 1}) {
+			t.Fatalf("Counts = %+v", s.Counts)
+		}
+		if len(s.Notes) != 2 || s.Notes[0].ID != "note-folded" || s.Notes[1].ID != "note-edge" {
+			t.Fatalf("filtered Notes = %+v", s.Notes)
+		}
+		n0 := s.Notes[0]
+		if !reflect.DeepEqual(n0.ElementIDs, []string{"t1", "n1", "n3", "missing-1"}) {
+			t.Errorf("n0.ElementIDs = %v", n0.ElementIDs)
+		}
+		if !reflect.DeepEqual(n0.UnresolvedIDs, []string{"missing-1"}) {
+			t.Errorf("n0.UnresolvedIDs = %v, want [missing-1]", n0.UnresolvedIDs)
+		}
+		if !reflect.DeepEqual(n0.ExcludedIDs, []string{"n3"}) {
+			t.Errorf("n0.ExcludedIDs = %v, want [n3]", n0.ExcludedIDs)
+		}
+	})
+
+	t.Run("selected filter includes via bound text container", func(t *testing.T) {
+		s, err := inspect.InspectBytes([]byte(richSceneJSON), inspect.Options{
+			Selection: &inspect.LiveSelection{SelectedElementIDs: []string{"t1"}},
+			Notes:     notes,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(s.Notes) != 2 || s.Notes[0].ID != "note-folded" || s.Notes[1].ID != "note-edge" {
+			t.Fatalf("selected Notes = %+v", s.Notes)
+		}
+		if !reflect.DeepEqual(s.Notes[1].ExcludedIDs, []string{"e2"}) {
+			t.Errorf("note-edge ExcludedIDs = %v, want [e2] (only n1 matched)", s.Notes[1].ExcludedIDs)
+		}
+	})
+
+	t.Run("combined frame and selected intersection", func(t *testing.T) {
+		s, err := inspect.InspectBytes([]byte(richSceneJSON), inspect.Options{
+			Frame:     "Billing",
+			Selection: &inspect.LiveSelection{SelectedElementIDs: []string{"n2"}},
+			Notes:     notes,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(s.Notes) != 1 || s.Notes[0].ID != "note-edge" {
+			t.Fatalf("combined Notes = %+v, want only [note-edge]", s.Notes)
+		}
+		if !reflect.DeepEqual(s.Notes[0].ExcludedIDs, []string{"n1"}) {
+			t.Errorf("note-edge ExcludedIDs = %v, want [n1]", s.Notes[0].ExcludedIDs)
+		}
+	})
+
+	t.Run("notes error keeps scene inspection and omits misleading notes", func(t *testing.T) {
+		s, err := inspect.InspectBytes([]byte(richSceneJSON), inspect.Options{
+			Notes:      notes,
+			NotesError: "notes unavailable: corrupt json",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.NotesError != "notes unavailable: corrupt json" {
+			t.Errorf("NotesError = %q", s.NotesError)
+		}
+		if s.Notes != nil {
+			t.Errorf("Notes = %+v, want nil when NotesError set", s.Notes)
+		}
+		if s.Counts.Nodes != 4 {
+			t.Errorf("Counts = %+v, want intact scene counts", s.Counts)
+		}
+	})
+}

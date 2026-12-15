@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/dbrmbota/excaly/internal/inspect"
+	"github.com/dbrmbota/excaly/internal/review"
 	"github.com/dbrmbota/excaly/internal/server"
 	"github.com/dbrmbota/excaly/internal/session"
 	filesync "github.com/dbrmbota/excaly/internal/sync"
@@ -248,4 +249,87 @@ func TestInspectSelectedLiveSessionCases(t *testing.T) {
 	if !strings.Contains(popText, "Selection: ids=[n1]") || !strings.Contains(popText, "e1 (arrow)") || strings.Contains(popText, "n2 (rectangle)") {
 		t.Fatalf("unexpected populated selection text:\n%s", popText)
 	}
+}
+
+func TestInspectNotesDefaultOverrideAndErrors(t *testing.T) {
+	isolateCacheDir(t)
+	path := writeInspectScene(t, inspectCLIValidScene)
+	offlineDeps := openDeps{
+		newRegistry: func() (*session.Registry, error) {
+			t.Fatal("inspect without --selected must not access session registry")
+			return nil, nil
+		},
+	}
+
+	defaultStore, err := review.NewStore(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := defaultStore.Add(t.Context(), review.AddInput{ElementIDs: []string{"t1", "missing"}, Body: "default note"}); err != nil {
+		t.Fatal(err)
+	}
+
+	textOut, stderr, err := executeCLISync(t, offlineDeps, "inspect", path)
+	if err != nil {
+		t.Fatalf("inspect default notes error: %v", err)
+	}
+	if stderr != "" {
+		t.Errorf("unexpected stderr: %q", stderr)
+	}
+	if !strings.Contains(textOut, "Notes:\n") || !strings.Contains(textOut, `body="default note"`) || !strings.Contains(textOut, "unresolved=[missing]") {
+		t.Fatalf("unexpected inspect text with notes:\n%s", textOut)
+	}
+
+	override := filepath.Join(t.TempDir(), "override.json")
+	overrideStore, err := review.NewStore(path, override)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := overrideStore.Add(t.Context(), review.AddInput{ElementIDs: []string{"t1", "n2"}, Body: "auth+n2"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := overrideStore.Add(t.Context(), review.AddInput{ElementIDs: []string{"n2"}, Body: "outside auth"}); err != nil {
+		t.Fatal(err)
+	}
+	jsonOut, _, err := executeCLISync(t, offlineDeps, "inspect", path, "--notes-file", override, "--frame", "Auth", "--json")
+	if err != nil {
+		t.Fatalf("inspect --notes-file --frame --json error: %v", err)
+	}
+	var summary inspect.Summary
+	if err := json.Unmarshal([]byte(jsonOut), &summary); err != nil {
+		t.Fatal(err)
+	}
+	if len(summary.Notes) != 1 || summary.Notes[0].Body != "auth+n2" || len(summary.Notes[0].ExcludedIDs) != 1 || summary.Notes[0].ExcludedIDs[0] != "n2" {
+		t.Fatalf("projected override notes = %+v", summary.Notes)
+	}
+
+	if err := os.WriteFile(overrideStore.Path(), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	corruptJSON, corruptErr, err := executeCLISync(t, offlineDeps, "inspect", path, "--notes-file", override, "--json")
+	if err != nil {
+		t.Fatalf("inspect with corrupt notes should still succeed: %v", err)
+	}
+	if !strings.Contains(corruptErr, "warning: notes unavailable") {
+		t.Errorf("expected stderr warning, got %q", corruptErr)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal([]byte(corruptJSON), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasNotes := decoded["notes"]; hasNotes {
+		t.Errorf("JSON unexpectedly contains notes alongside notesError: %s", corruptJSON)
+	}
+	if decoded["notesError"] != "notes unavailable" {
+		t.Errorf("notesError = %v", decoded["notesError"])
+	}
+
+	if _, _, err := executeCLISync(t, offlineDeps, "inspect", path, "--notes-file", " "); err == nil {
+		t.Error("expected error for blank --notes-file")
+	}
+	missingDiagram := openTestMissingScenePath(t)
+	if _, _, err := executeCLISync(t, offlineDeps, "inspect", missingDiagram, "--notes-file", override); err == nil {
+		t.Error("expected error for missing diagram")
+	}
+	assertNotCreated(t, missingDiagram)
 }

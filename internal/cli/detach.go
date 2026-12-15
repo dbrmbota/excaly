@@ -54,7 +54,7 @@ type detachLaunch struct {
 
 type launchDetachedFunc func(ctx context.Context, filePath string, opts openOptions) (detachLaunch, error)
 
-func runOpenDetached(cmd *cobra.Command, deps openDeps, opts openOptions, filePath string, logger *slog.Logger) error {
+func runOpenDetached(cmd *cobra.Command, deps openDeps, opts openOptions, filePath, expectedNotesPath string, logger *slog.Logger) error {
 	ctx := cmd.Context()
 	reg, err := deps.registry()
 	if err != nil {
@@ -63,6 +63,9 @@ func runOpenDetached(cmd *cobra.Command, deps openDeps, opts openOptions, filePa
 	desc, health, lookupErr := reg.Lookup(ctx, filePath)
 	if lookupErr == nil {
 		if err := checkRequestedPort(desc, opts, filePath); err != nil {
+			return err
+		}
+		if err := checkRequestedNotesFile(ctx, deps.sessionClient(), desc, opts, expectedNotesPath, filePath); err != nil {
 			return err
 		}
 		if _, err := fmt.Fprintln(cmd.OutOrStdout(), desc.AuthURL()); err != nil {
@@ -193,6 +196,9 @@ func detachChildArgs(filePath string, opts openOptions) []string {
 	}
 	if opts.dev {
 		args = append(args, "--dev")
+	}
+	if opts.hasNotesFile {
+		args = append(args, "--notes-file="+opts.notesFile)
 	}
 	return args
 }

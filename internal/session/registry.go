@@ -32,17 +32,13 @@ type Registry struct {
 	lockTimeout time.Duration
 }
 
-// DefaultSessionsDir returns <EXCALY_CACHE_DIR>/sessions when EXCALY_CACHE_DIR
-// is set, else <os.UserCacheDir()>/excaly/sessions.
+// DefaultSessionsDir returns <paths.CacheRoot()>/sessions.
 func DefaultSessionsDir() (string, error) {
-	if dir := os.Getenv("EXCALY_CACHE_DIR"); dir != "" {
-		return filepath.Join(dir, "sessions"), nil
-	}
-	cache, err := os.UserCacheDir()
+	root, err := paths.CacheRoot()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(cache, "excaly", "sessions"), nil
+	return filepath.Join(root, "sessions"), nil
 }
 
 func NewRegistry() (*Registry, error) {

@@ -107,6 +107,7 @@ func connectTab(t *testing.T, srv *server.Server, client *http.Client) *renderTa
 	resp := openEventStream(t, ctx, srv, client.Jar)
 	reader := bufio.NewReader(resp.Body)
 	readSSEFrame(t, reader)
+	assertInitialNotesSSE(t, reader)
 	return &renderTab{srv: srv, client: client, reader: reader, cancel: cancel}
 }
 

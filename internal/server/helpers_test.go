@@ -18,6 +18,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/dbrmbota/excaly/internal/review"
 	"github.com/dbrmbota/excaly/internal/server"
 	filesync "github.com/dbrmbota/excaly/internal/sync"
 )
@@ -87,13 +88,40 @@ func defaultStaticFS() fstest.MapFS {
 
 func listen(t *testing.T, file *filesync.File, broker *filesync.Broker, opts ...server.Option) *server.Server {
 	t.Helper()
-	opts = append([]server.Option{server.WithStaticFS(defaultStaticFS())}, opts...)
+	store, err := review.NewStore(file.TargetPath(), filepath.Join(t.TempDir(), "notes.json"))
+	if err != nil {
+		t.Fatalf("review.NewStore() error: %v", err)
+	}
+	defaultSvc := review.NewService(store)
+	t.Cleanup(defaultSvc.Close)
+	opts = append([]server.Option{
+		server.WithStaticFS(defaultStaticFS()),
+		server.WithReviewService(defaultSvc),
+	}, opts...)
 	srv, err := server.Listen(file, broker, opts...)
 	if err != nil {
 		t.Fatalf("server.Listen() error: %v", err)
 	}
 	t.Cleanup(func() { _ = srv.Close() })
 	return srv
+}
+
+func assertInitialNotesSSE(t *testing.T, r *bufio.Reader) {
+	t.Helper()
+	frame := readSSEFrame(t, r)
+	name, data := parseSSEFrame(frame)
+	if name != "notes" {
+		t.Fatalf("initial SSE frame after connected = %q, want notes event", frame)
+	}
+	var body struct {
+		Notes []review.Note `json:"notes"`
+	}
+	if err := json.Unmarshal([]byte(data), &body); err != nil {
+		t.Fatalf("initial notes data %q: %v", data, err)
+	}
+	if body.Notes == nil {
+		t.Fatalf("initial notes array is nil in %q", data)
+	}
 }
 
 func portOf(t *testing.T, srv *server.Server) string {

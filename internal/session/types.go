@@ -93,6 +93,10 @@ type Selection struct {
 	Viewport           *Viewport `json:"viewport"`
 }
 
+type NotesConfig struct {
+	NotesFile string `json:"notesFile"`
+}
+
 type StartFunc func(canonicalPath string) (Descriptor, error)
 
 type AcquireResult struct {

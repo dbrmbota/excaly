@@ -11,9 +11,11 @@ import (
 )
 
 type inspectOptions struct {
-	frame    string
-	selected bool
-	jsonOut  bool
+	frame        string
+	selected     bool
+	jsonOut      bool
+	notesFile    string
+	hasNotesFile bool
 }
 
 func newInspectCmd(deps openDeps) *cobra.Command {
@@ -23,6 +25,7 @@ func newInspectCmd(deps openDeps) *cobra.Command {
 		Short: "Inspect an .excalidraw file semantically",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			opts.hasNotesFile = cmd.Flags().Changed("notes-file")
 			return runInspect(cmd, deps, args[0], opts)
 		},
 	}
@@ -30,10 +33,16 @@ func newInspectCmd(deps openDeps) *cobra.Command {
 	flags.StringVar(&opts.frame, "frame", "", "Scope output to one frame by ID or case-insensitive name")
 	flags.BoolVar(&opts.selected, "selected", false, "Focus output on the active browser selection and viewport")
 	flags.BoolVar(&opts.jsonOut, "json", false, "Emit indented JSON instead of text")
+	flags.StringVar(&opts.notesFile, "notes-file", "", "override the notes sidecar JSON path")
 	return cmd
 }
 
 func runInspect(cmd *cobra.Command, deps openDeps, filePath string, opts inspectOptions) error {
+	store, err := openNotesStore(filePath, notesFileFlag{path: opts.notesFile, set: opts.hasNotesFile})
+	if err != nil {
+		return err
+	}
+
 	var liveSel *inspect.LiveSelection
 	if opts.selected {
 		reg, err := deps.registry()
@@ -74,13 +83,35 @@ func runInspect(cmd *cobra.Command, deps openDeps, filePath string, opts inspect
 		}
 	}
 
+	var noteInputs []inspect.NoteInput
+	var notesErr string
+	doc, notesReadErr := store.Read()
+	if notesReadErr != nil {
+		notesErr = "notes unavailable"
+	} else if len(doc.Notes) > 0 {
+		noteInputs = make([]inspect.NoteInput, len(doc.Notes))
+		for i, n := range doc.Notes {
+			noteInputs[i] = inspect.NoteInput{
+				ID:         n.ID,
+				ElementIDs: n.ElementIDs,
+				Body:       n.Body,
+				CreatedAt:  n.CreatedAt,
+			}
+		}
+	}
+
 	summary, err := inspect.InspectFile(filePath, inspect.Options{
 		DisplayPath: filePath,
 		Frame:       opts.frame,
 		Selection:   liveSel,
+		Notes:       noteInputs,
+		NotesError:  notesErr,
 	})
 	if err != nil {
 		return err
+	}
+	if notesReadErr != nil {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: notes unavailable: %v\n", notesReadErr)
 	}
 
 	if opts.jsonOut {

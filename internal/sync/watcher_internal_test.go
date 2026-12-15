@@ -295,3 +295,110 @@ func TestFSNotifyChannelCloseWarnsOnceAndDegradesWithoutSpin(t *testing.T) {
 		t.Fatalf("warnings after degrade = %d, want exactly 1", got)
 	}
 }
+
+func waitForAtomicCount(t *testing.T, count *atomic.Int32, want int32) {
+	t.Helper()
+	deadline := time.Now().Add(internalWaitTimeout)
+	for count.Load() < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for callback count >= %d (got %d)", want, count.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestPathWatcherFailedFSNotifyDegradesToPolling(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		factory func(closed *atomic.Int32) func() (fsWatcher, error)
+		wantCl  int32
+	}{
+		{
+			name: "constructor error",
+			factory: func(_ *atomic.Int32) func() (fsWatcher, error) {
+				return func() (fsWatcher, error) { return nil, errors.New("boom") }
+			},
+			wantCl: 0,
+		},
+		{
+			name: "add error",
+			factory: func(_ *atomic.Int32) func() (fsWatcher, error) {
+				fake := &fakeFSWatcher{addErr: errors.New("add failed")}
+				return func() (fsWatcher, error) { return fake, nil }
+			},
+			wantCl: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "notes.json")
+			handler := &captureHandler{}
+			var calls atomic.Int32
+
+			var closed atomic.Int32
+			var fake *fakeFSWatcher
+			factory := tc.factory(&closed)
+			if tc.name == "add error" {
+				f, _ := factory()
+				fake = f.(*fakeFSWatcher)
+				factory = func() (fsWatcher, error) { return fake, nil }
+			}
+
+			w := StartPathWatcher(
+				context.Background(),
+				target,
+				func() { calls.Add(1) },
+				WithPollInterval(internalPollInterval),
+				WithCoalesceDelay(internalCoalesceDelay),
+				WithLogger(slog.New(handler)),
+				withFSWatcherFactory(factory),
+			)
+			t.Cleanup(w.Close)
+
+			if got := handler.warningCount(); got < 1 {
+				t.Fatalf("warnings = %d, want >= 1", got)
+			}
+			if fake != nil && fake.closed.Load() != tc.wantCl {
+				t.Fatalf("fsnotify Close calls = %d, want %d", fake.closed.Load(), tc.wantCl)
+			}
+
+			if err := os.WriteFile(target, []byte(`{"v":1}`), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			waitForAtomicCount(t, &calls, 1)
+		})
+	}
+}
+
+func TestPathWatcherPollingDetectsCreateModifyAndRemove(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "notes.json")
+	var calls atomic.Int32
+
+	w := StartPathWatcher(
+		context.Background(),
+		target,
+		func() { calls.Add(1) },
+		WithPollInterval(internalPollInterval),
+		WithCoalesceDelay(internalCoalesceDelay),
+		withFSWatcherFactory(func() (fsWatcher, error) { return inertFSWatcher(), nil }),
+	)
+	t.Cleanup(w.Close)
+
+	if err := os.WriteFile(target, []byte(`{"v":1}`), 0o600); err != nil {
+		t.Fatalf("WriteFile(create): %v", err)
+	}
+	waitForAtomicCount(t, &calls, 1)
+	afterCreate := calls.Load()
+
+	if err := os.WriteFile(target, []byte(`{"v":22}`), 0o600); err != nil {
+		t.Fatalf("WriteFile(modify): %v", err)
+	}
+	waitForAtomicCount(t, &calls, afterCreate+1)
+	afterModify := calls.Load()
+
+	if err := os.Remove(target); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	waitForAtomicCount(t, &calls, afterModify+1)
+}

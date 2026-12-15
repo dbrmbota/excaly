@@ -7,12 +7,14 @@ import (
 	"log/slog"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/dbrmbota/excaly/internal/browser"
 	"github.com/dbrmbota/excaly/internal/render"
+	"github.com/dbrmbota/excaly/internal/review"
 	"github.com/dbrmbota/excaly/internal/server"
 	"github.com/dbrmbota/excaly/internal/session"
 	filesync "github.com/dbrmbota/excaly/internal/sync"
@@ -78,10 +80,12 @@ func (d openDeps) detachHandshakeTimeout() time.Duration {
 }
 
 type openOptions struct {
-	port   int
-	noOpen bool
-	dev    bool
-	detach bool
+	port         int
+	noOpen       bool
+	dev          bool
+	detach       bool
+	notesFile    string
+	hasNotesFile bool
 }
 
 func defaultOpenDeps() openDeps {
@@ -101,6 +105,7 @@ func newOpenCmd(deps openDeps) *cobra.Command {
 		Short: "Open an .excalidraw file in your browser with live two-way sync",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
+			opts.hasNotesFile = c.Flags().Changed("notes-file")
 			return runOpen(c, deps, opts, args[0])
 		},
 	}
@@ -108,8 +113,23 @@ func newOpenCmd(deps openDeps) *cobra.Command {
 	c.Flags().BoolVar(&opts.noOpen, "no-open", false, "print the URL without opening the browser")
 	c.Flags().BoolVar(&opts.dev, "dev", false, "serve the API only; the frontend runs under Vite")
 	c.Flags().BoolVar(&opts.detach, "detach", false, "start the server in the background and return immediately")
+	c.Flags().StringVar(&opts.notesFile, "notes-file", "", "override the notes sidecar JSON path")
 	_ = c.Flags().MarkHidden("dev")
 	return c
+}
+
+func checkRequestedNotesFile(ctx context.Context, client *session.Client, desc session.Descriptor, opts openOptions, expectedNotesPath, filePath string) error {
+	if !opts.hasNotesFile {
+		return nil
+	}
+	cfg, err := client.NotesConfig(ctx, desc)
+	if err != nil {
+		return fmt.Errorf("could not verify notes configuration for %q: %w", filePath, err)
+	}
+	if cfg.NotesFile != expectedNotesPath {
+		return fmt.Errorf("excaly already running for %q with notes file %q, requested --notes-file %q", filePath, cfg.NotesFile, expectedNotesPath)
+	}
+	return nil
 }
 
 func checkRequestedPort(desc session.Descriptor, opts openOptions, filePath string) error {
@@ -152,6 +172,18 @@ func runOpen(cmd *cobra.Command, deps openDeps, opts openOptions, filePath strin
 		return err
 	}
 
+	var expectedNotesPath string
+	if opts.hasNotesFile {
+		if strings.TrimSpace(opts.notesFile) == "" {
+			return errors.New("open: --notes-file must not be blank")
+		}
+		pinnedStore, storeErr := review.NewStore(filePath, opts.notesFile)
+		if storeErr != nil {
+			return storeErr
+		}
+		expectedNotesPath = pinnedStore.Path()
+	}
+
 	detachChild := os.Getenv(detachChildEnv) == "1"
 	if detachChild {
 		_ = os.Unsetenv(detachChildEnv)
@@ -159,7 +191,7 @@ func runOpen(cmd *cobra.Command, deps openDeps, opts openOptions, filePath strin
 			return errors.New("open: --detach is not allowed in a detached child process")
 		}
 	} else if opts.detach {
-		return runOpenDetached(cmd, deps, opts, filePath, logger)
+		return runOpenDetached(cmd, deps, opts, filePath, expectedNotesPath, logger)
 	}
 
 	reg, err := deps.registry()
@@ -170,13 +202,27 @@ func runOpen(cmd *cobra.Command, deps openDeps, opts openOptions, filePath strin
 	var srv *server.Server
 	var serveErr chan error
 	var watcher *filesync.Watcher
+	var reviewSvc *review.Service
 	startFn := func(canonical string) (session.Descriptor, error) {
+		override := ""
+		if opts.hasNotesFile {
+			override = opts.notesFile
+		}
+		store, err := review.NewStore(canonical, override)
+		if err != nil {
+			return session.Descriptor{}, err
+		}
 		file, err := filesync.Open(canonical)
 		if err != nil {
 			return session.Descriptor{}, err
 		}
+		reviewSvc = review.NewService(store)
 		broker := filesync.NewBroker(file.Snapshot().Revision)
-		serverOpts := append(slices.Clone(deps.serverOpts), server.WithPort(opts.port), server.WithLogger(logger))
+		serverOpts := append(slices.Clone(deps.serverOpts),
+			server.WithPort(opts.port),
+			server.WithLogger(logger),
+			server.WithReviewService(reviewSvc),
+		)
 		if testDebounce > 0 {
 			serverOpts = append(serverOpts, server.WithTestSaveDebounce(testDebounce))
 		}
@@ -213,6 +259,9 @@ func runOpen(cmd *cobra.Command, deps openDeps, opts openOptions, filePath strin
 				logger.Warn("could not close child stdout", "error", closeErr)
 			}
 		}
+		if reviewSvc != nil {
+			reviewSvc.Close()
+		}
 		if srv != nil {
 			if watcher != nil {
 				watcher.Close()
@@ -221,6 +270,22 @@ func runOpen(cmd *cobra.Command, deps openDeps, opts openOptions, filePath strin
 			return errors.Join(err, <-serveErr)
 		}
 		return err
+	}
+
+	if result.Reused {
+		reuseErr := checkRequestedPort(result.Descriptor, opts, filePath)
+		if reuseErr == nil {
+			reuseErr = checkRequestedNotesFile(ctx, deps.sessionClient(), result.Descriptor, opts, expectedNotesPath, filePath)
+		}
+		if reuseErr != nil {
+			if detachChild {
+				_ = writeDetachHandshake(cmd.OutOrStdout(), detachHandshake{Error: reuseErr.Error()})
+				if closeErr := deps.childOutCloser()(); closeErr != nil {
+					logger.Warn("could not close child stdout", "error", closeErr)
+				}
+			}
+			return reuseErr
+		}
 	}
 
 	shutdown := func() error {
@@ -262,9 +327,6 @@ func runOpen(cmd *cobra.Command, deps openDeps, opts openOptions, filePath strin
 			return nil
 		}
 	} else if result.Reused {
-		if err := checkRequestedPort(result.Descriptor, opts, filePath); err != nil {
-			return err
-		}
 		if _, err := fmt.Fprintln(cmd.OutOrStdout(), result.Descriptor.AuthURL()); err != nil {
 			return err
 		}

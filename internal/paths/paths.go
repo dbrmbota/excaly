@@ -66,3 +66,15 @@ func Hash(canonicalPath string) string {
 	sum := sha256.Sum256([]byte(canonicalPath))
 	return hex.EncodeToString(sum[:])
 }
+
+// CacheRoot returns EXCALY_CACHE_DIR when nonempty, else <os.UserCacheDir()>/excaly.
+func CacheRoot() (string, error) {
+	if dir := os.Getenv("EXCALY_CACHE_DIR"); dir != "" {
+		return dir, nil
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(cache, "excaly"), nil
+}

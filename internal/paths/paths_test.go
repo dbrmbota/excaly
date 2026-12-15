@@ -187,3 +187,27 @@ func TestHash(t *testing.T) {
 		t.Errorf("Hash(%q) = %q (len %d), want %q", input, got, len(got), want)
 	}
 }
+
+func TestCacheRoot(t *testing.T) {
+	t.Setenv("EXCALY_CACHE_DIR", "/tmp/excaly-test-cache")
+	got, err := paths.CacheRoot()
+	if err != nil {
+		t.Fatalf("CacheRoot() override error: %v", err)
+	}
+	if want := "/tmp/excaly-test-cache"; got != want {
+		t.Errorf("CacheRoot() override = %q, want %q", got, want)
+	}
+
+	t.Setenv("EXCALY_CACHE_DIR", "")
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		t.Skipf("UserCacheDir unavailable: %v", err)
+	}
+	got, err = paths.CacheRoot()
+	if err != nil {
+		t.Fatalf("CacheRoot() default error: %v", err)
+	}
+	if want := filepath.Join(cache, "excaly"); got != want {
+		t.Errorf("CacheRoot() default = %q, want %q", got, want)
+	}
+}

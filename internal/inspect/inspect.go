@@ -36,48 +36,7 @@ func InspectBytes(raw []byte, opts Options) (Summary, error) {
 		return Summary{}, err
 	}
 
-	indexByID := make(map[string]int, len(elems))
-	for i := range elems {
-		indexByID[elems[i].id] = i
-	}
-
-	fallbackContainer := make(map[string]string)
-	for i := range elems {
-		if elems[i].elemType == "text" {
-			continue
-		}
-		for _, tid := range elems[i].boundTextIDs {
-			if fallbackContainer[tid] == "" {
-				fallbackContainer[tid] = elems[i].id
-			}
-		}
-	}
-
-	boundToContainer := make(map[string]string)
-	containerLabels := make(map[string][]string)
-	for i := range elems {
-		el := &elems[i]
-		if el.elemType != "text" {
-			continue
-		}
-		var targetID string
-		if el.containerID != "" {
-			if idx, ok := indexByID[el.containerID]; ok && el.containerID != el.id && elems[idx].elemType != "text" {
-				targetID = el.containerID
-			}
-		} else if fb := fallbackContainer[el.id]; fb != "" {
-			if idx, ok := indexByID[fb]; ok && fb != el.id && elems[idx].elemType != "text" {
-				targetID = fb
-			}
-		}
-		if targetID == "" {
-			continue
-		}
-		boundToContainer[el.id] = targetID
-		if lbl := textLabel(el); lbl != "" {
-			containerLabels[targetID] = append(containerLabels[targetID], lbl)
-		}
-	}
+	indexByID, boundToContainer, containerLabels := foldBoundText(elems)
 
 	var frames, nodes, edges, freehand []parsedElement
 	var targets []parsedElement
@@ -337,6 +296,25 @@ func InspectBytes(raw []byte, opts Options) (Summary, error) {
 		})
 	}
 
+	finalIncluded := make(map[string]bool, len(outFrames)+len(outNodes)+len(outEdges)+len(outFreehand))
+	for _, f := range outFrames {
+		finalIncluded[f.ID] = true
+	}
+	for _, n := range outNodes {
+		finalIncluded[n.ID] = true
+	}
+	for _, e := range outEdges {
+		finalIncluded[e.ID] = true
+	}
+	for _, fd := range outFreehand {
+		finalIncluded[fd.ID] = true
+	}
+
+	var notesOut []NoteSummary
+	if opts.NotesError == "" {
+		notesOut = projectNotes(opts.Notes, elems, indexByID, boundToContainer, containerLabels, included != nil, finalIncluded)
+	}
+
 	var bounds *Bounds
 	if merged := mergeAABBs(boxes); merged != nil {
 		b := merged.toBounds()
@@ -354,12 +332,191 @@ func InspectBytes(raw []byte, opts Options) (Summary, error) {
 			Edges:    len(outEdges),
 			Freehand: len(outFreehand),
 		},
-		Selection: selSummary,
-		Frames:    outFrames,
-		Nodes:     outNodes,
-		Edges:     outEdges,
-		Freehand:  outFreehand,
+		Selection:  selSummary,
+		Frames:     outFrames,
+		Nodes:      outNodes,
+		Edges:      outEdges,
+		Freehand:   outFreehand,
+		Notes:      notesOut,
+		NotesError: opts.NotesError,
 	}, nil
+}
+
+func SummarizeTargets(raw []byte, ids []string) ([]Target, []string, error) {
+	elems, err := parseScene(raw)
+	if err != nil {
+		return []Target{}, dedupeNonBlankIDs(ids), err
+	}
+	indexByID, boundToContainer, containerLabels := foldBoundText(elems)
+	targets, unresolved := summarizeTargets(elems, indexByID, boundToContainer, containerLabels, ids)
+	return targets, unresolved, nil
+}
+
+func foldBoundText(elems []parsedElement) (map[string]int, map[string]string, map[string][]string) {
+	indexByID := make(map[string]int, len(elems))
+	for i := range elems {
+		indexByID[elems[i].id] = i
+	}
+
+	fallbackContainer := make(map[string]string)
+	for i := range elems {
+		if elems[i].elemType == "text" {
+			continue
+		}
+		for _, tid := range elems[i].boundTextIDs {
+			if fallbackContainer[tid] == "" {
+				fallbackContainer[tid] = elems[i].id
+			}
+		}
+	}
+
+	boundToContainer := make(map[string]string)
+	containerLabels := make(map[string][]string)
+	for i := range elems {
+		el := &elems[i]
+		if el.elemType != "text" {
+			continue
+		}
+		var targetID string
+		if el.containerID != "" {
+			if idx, ok := indexByID[el.containerID]; ok && el.containerID != el.id && elems[idx].elemType != "text" {
+				targetID = el.containerID
+			}
+		} else if fb := fallbackContainer[el.id]; fb != "" {
+			if idx, ok := indexByID[fb]; ok && fb != el.id && elems[idx].elemType != "text" {
+				targetID = fb
+			}
+		}
+		if targetID == "" {
+			continue
+		}
+		boundToContainer[el.id] = targetID
+		if lbl := textLabel(el); lbl != "" {
+			containerLabels[targetID] = append(containerLabels[targetID], lbl)
+		}
+	}
+	return indexByID, boundToContainer, containerLabels
+}
+
+func summarizeTargets(
+	elems []parsedElement,
+	indexByID map[string]int,
+	boundToContainer map[string]string,
+	containerLabels map[string][]string,
+	ids []string,
+) ([]Target, []string) {
+	targets := []Target{}
+	unresolved := []string{}
+	seen := make(map[string]bool, len(ids))
+	for _, rawID := range ids {
+		if strings.TrimSpace(rawID) == "" || seen[rawID] {
+			continue
+		}
+		seen[rawID] = true
+		idx, exists := indexByID[rawID]
+		if !exists {
+			unresolved = append(unresolved, rawID)
+			continue
+		}
+		el := &elems[idx]
+		targets = append(targets, buildTarget(el, boundToContainer, containerLabels))
+	}
+	return targets, unresolved
+}
+
+func buildTarget(el *parsedElement, boundToContainer map[string]string, containerLabels map[string][]string) Target {
+	var label string
+	switch {
+	case el.kind == kindFrame:
+		label = el.name
+		if label == "" {
+			label = strings.Join(containerLabels[el.id], "\n")
+		}
+	case el.elemType == "text":
+		label = textLabel(el)
+	default:
+		label = strings.Join(containerLabels[el.id], "\n")
+	}
+	return Target{
+		ID:          el.id,
+		Type:        el.elemType,
+		Label:       label,
+		ContainerID: boundToContainer[el.id],
+	}
+}
+
+func dedupeNonBlankIDs(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if strings.TrimSpace(id) == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
+func projectNotes(
+	notes []NoteInput,
+	elems []parsedElement,
+	indexByID map[string]int,
+	boundToContainer map[string]string,
+	containerLabels map[string][]string,
+	filtered bool,
+	finalIncluded map[string]bool,
+) []NoteSummary {
+	out := []NoteSummary{}
+	for _, note := range notes {
+		matched := !filtered
+		var unresolved []string
+		var excluded []string
+		seenUnresolved := make(map[string]bool)
+		seenExcluded := make(map[string]bool)
+
+		for _, rawID := range note.ElementIDs {
+			if strings.TrimSpace(rawID) == "" {
+				continue
+			}
+			resolvedID := rawID
+			if cid, ok := boundToContainer[rawID]; ok {
+				resolvedID = cid
+			}
+			if _, exists := indexByID[resolvedID]; !exists {
+				if !seenUnresolved[rawID] {
+					seenUnresolved[rawID] = true
+					unresolved = append(unresolved, rawID)
+				}
+				continue
+			}
+			if filtered {
+				if finalIncluded[resolvedID] {
+					matched = true
+				} else if !seenExcluded[rawID] {
+					seenExcluded[rawID] = true
+					excluded = append(excluded, rawID)
+				}
+			}
+		}
+
+		if !matched {
+			continue
+		}
+		targets, _ := summarizeTargets(elems, indexByID, boundToContainer, containerLabels, note.ElementIDs)
+		elemIDs := make([]string, len(note.ElementIDs))
+		copy(elemIDs, note.ElementIDs)
+		out = append(out, NoteSummary{
+			ID:            note.ID,
+			ElementIDs:    elemIDs,
+			Body:          note.Body,
+			CreatedAt:     note.CreatedAt,
+			Targets:       targets,
+			UnresolvedIDs: unresolved,
+			ExcludedIDs:   excluded,
+		})
+	}
+	return out
 }
 
 func textLabel(el *parsedElement) string {
