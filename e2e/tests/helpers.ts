@@ -75,6 +75,23 @@ export interface InspectFreehandSummary {
   readonly nearby: Array<{ readonly id: string; readonly distance: number }>;
 }
 
+export interface InspectTargetSummary {
+  readonly id: string;
+  readonly type: string;
+  readonly label?: string;
+  readonly containerId?: string;
+}
+
+export interface InspectNoteSummary {
+  readonly id: string;
+  readonly elementIds: string[];
+  readonly body: string;
+  readonly createdAt: string;
+  readonly targets: InspectTargetSummary[];
+  readonly unresolvedIds?: string[];
+  readonly excludedIds?: string[];
+}
+
 export interface InspectSummary {
   readonly notice: string;
   readonly file: string;
@@ -98,6 +115,8 @@ export interface InspectSummary {
     readonly bounds: InspectBounds;
   }>;
   readonly freehand: InspectFreehandSummary[];
+  readonly notes?: InspectNoteSummary[];
+  readonly notesError?: string;
 }
 
 function seedFromId(id: string): number {
