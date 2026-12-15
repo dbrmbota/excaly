@@ -1,7 +1,7 @@
 import type { ReactElement } from "react";
 import { useSyncExternalStore } from "react";
-import { ChromePill } from "@/components/ui/ChromePill";
 import type { ChromeTone } from "@/components/ui/tone";
+import { TONE_DOT_CLASS } from "@/components/ui/tone";
 import type { SyncSnapshot, SyncSnapshotStore } from "@/sync/controller";
 
 export type SyncBadgeKey =
@@ -73,14 +73,19 @@ export function SyncStatusBadge({ store }: SyncStatusBadgeProps): ReactElement {
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const state = deriveSyncBadgeState(snapshot);
   return (
-    <ChromePill
-      tone={state.tone}
-      active={state.pulse}
+    <div
+      role="status"
+      aria-live="polite"
       data-testid="sync-status-badge"
       data-status={state.key}
       data-revision={String(snapshot.revision ?? "")}
+      className="inline-flex select-none items-center gap-2 text-sm font-medium whitespace-nowrap text-chrome-fg"
     >
-      {state.label}
-    </ChromePill>
+      <span
+        aria-hidden="true"
+        className={`size-2 shrink-0 rounded-full ${TONE_DOT_CLASS[state.tone]}${state.pulse ? " animate-pulse" : ""}`}
+      />
+      <span>{state.label}</span>
+    </div>
   );
 }

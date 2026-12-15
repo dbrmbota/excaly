@@ -48,6 +48,21 @@
   }
 }
 
+@layer components {
+  /* Seat Excalidraw's mobile right tool rail directly beneath the icon-only Notes trigger. */
+  .excalidraw--mobile:has([data-testid="notes-trigger"])
+    .mobile-misc-tools-container {
+    top: calc(
+      5rem +
+      var(--lg-button-size) +
+      1px -
+      var(--editor-container-padding)
+    );
+    border-top: 0;
+    border-top-left-radius: 0;
+  }
+}
+
 @keyframes excaly-notice-in {
   from {
     opacity: 0;

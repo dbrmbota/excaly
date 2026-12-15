@@ -63,6 +63,14 @@ export class FakeEventSource implements EventSourceLike {
     this.dispatch("scene", new MessageEvent("scene", { data }));
   }
 
+  emitNotes(payload: unknown): void {
+    this.emitRawNotes(JSON.stringify(payload));
+  }
+
+  emitRawNotes(data: unknown): void {
+    this.dispatch("notes", new MessageEvent("notes", { data }));
+  }
+
   emitError(closed: boolean): void {
     this.readyState = closed ? EVENT_SOURCE_CLOSED : 0;
     this.dispatch("error", new Event("error"));

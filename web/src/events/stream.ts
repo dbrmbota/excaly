@@ -12,6 +12,12 @@ export type RenderNotificationHandler = (
   signal: AbortSignal,
 ) => void;
 
+export interface NotesReceiver {
+  onOpen(): void;
+  onNotes(data: unknown): void;
+  onError(event: { readonly closed: boolean }): void;
+}
+
 export interface EventStreamHandlers {
   readonly onOpen: () => void;
   readonly onEvent: (type: "scene" | "invalid", data: unknown) => void;
@@ -48,6 +54,7 @@ interface Subscriber {
 export function createEventStream(
   onRender: RenderNotificationHandler,
   factory: EventSourceFactory = (url) => new EventSource(url),
+  receiver?: NotesReceiver,
 ): EventStream {
   const subscribers = new Set<Subscriber>();
   let connection: Connection | null = null;
@@ -59,6 +66,17 @@ export function createEventStream(
         subscriber.informed = true;
         notify(subscriber.handlers);
       }
+    }
+  }
+
+  function notifyReceiver(notify: (target: NotesReceiver) => void): void {
+    if (!receiver) {
+      return;
+    }
+    try {
+      notify(receiver);
+    } catch {
+      // Isolate notes decoder/handler failures from the shared SSE connection.
     }
   }
 
@@ -84,6 +102,7 @@ export function createEventStream(
       }
       current.state = "open";
       broadcast((handlers) => handlers.onOpen());
+      notifyReceiver((target) => target.onOpen());
     };
     const handleMessage = (type: "scene" | "invalid") => (event: Event) => {
       if (isCurrent()) {
@@ -93,6 +112,13 @@ export function createEventStream(
     };
     const handleScene = handleMessage("scene");
     const handleInvalid = handleMessage("invalid");
+    const handleNotes = (event: Event) => {
+      if (!isCurrent()) {
+        return;
+      }
+      const data = (event as MessageEvent).data;
+      notifyReceiver((target) => target.onNotes(data));
+    };
     const handleError = () => {
       if (!isCurrent()) {
         return;
@@ -103,6 +129,7 @@ export function createEventStream(
         discard();
       }
       broadcast((handlers) => handlers.onError({ closed }));
+      notifyReceiver((target) => target.onError({ closed }));
     };
     const handleRender = (event: Event) => {
       if (!isCurrent()) {
@@ -117,12 +144,14 @@ export function createEventStream(
     source.addEventListener("open", handleOpen);
     source.addEventListener("scene", handleScene);
     source.addEventListener("invalid", handleInvalid);
+    source.addEventListener("notes", handleNotes);
     source.addEventListener("error", handleError);
     source.addEventListener("render", handleRender);
     current.detach = () => {
       source.removeEventListener("open", handleOpen);
       source.removeEventListener("scene", handleScene);
       source.removeEventListener("invalid", handleInvalid);
+      source.removeEventListener("notes", handleNotes);
       source.removeEventListener("error", handleError);
       source.removeEventListener("render", handleRender);
     };

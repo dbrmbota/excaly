@@ -175,7 +175,7 @@ describe("SyncStatusBadge", () => {
     expect(screen.getByTestId("sync-status-badge")).toHaveTextContent("Saving");
   });
 
-  it("renders a polite status pill with the derived state", () => {
+  it("renders an unboxed polite status with tone dot and pulse", () => {
     const state = snapshot({ connectionStatus: "reconnecting" });
     const store: SyncSnapshotStore = {
       subscribe: () => () => {},
@@ -189,6 +189,27 @@ describe("SyncStatusBadge", () => {
     expect(badge).toHaveAttribute("aria-live", "polite");
     expect(badge).toHaveAttribute("data-status", "reconnecting");
     expect(badge).toHaveTextContent("Reconnecting");
+    expect(badge.className).not.toMatch(/\b(bg-|border|shadow|rounded)/);
+
+    const dot = badge.querySelector('[aria-hidden="true"]');
+    expect(dot).not.toBeNull();
+    expect(dot).toHaveClass("bg-tone-warning", "animate-pulse");
+  });
+
+  it("omits pulse when the derived state is steady", () => {
+    const state = snapshot({ connectionStatus: "connected" });
+    const store: SyncSnapshotStore = {
+      subscribe: () => () => {},
+      getSnapshot: () => state,
+    };
+
+    render(<SyncStatusBadge store={store} />);
+
+    const dot = screen
+      .getByTestId("sync-status-badge")
+      .querySelector('[aria-hidden="true"]');
+    expect(dot).toHaveClass("bg-tone-success");
+    expect(dot).not.toHaveClass("animate-pulse");
   });
 
   it("renders the numeric revision as data-revision", () => {
