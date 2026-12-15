@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "excaly render --json output",
+  "description": "Stdout JSON emitted by excaly v0.2 for `excaly render <file> -o <image> --json` after a successful render.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["path", "format", "width", "height"],
+  "properties": {
+    "path": { "type": "string" },
+    "format": {
+      "type": "string",
+      "enum": ["png", "svg"]
+    },
+    "width": { "type": "number", "exclusiveMinimum": 0 },
+    "height": { "type": "number", "exclusiveMinimum": 0 }
+  }
+}

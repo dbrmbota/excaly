@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "excaly review wait --json output",
+  "description": "Stdout JSON emitted by excaly v0.2 for `excaly review wait <file> --json` after a verdict is delivered.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["notice", "file", "verdict", "globalNote", "revision", "notes", "elements", "unresolvedIds"],
+  "properties": {
+    "notice": { "type": "string" },
+    "file": { "type": "string" },
+    "verdict": {
+      "type": "string",
+      "enum": ["approved", "approved_with_notes", "changes_requested"]
+    },
+    "globalNote": { "type": "string" },
+    "revision": { "type": "integer", "minimum": 0 },
+    "notes": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/note" }
+    },
+    "elements": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/target" }
+    },
+    "unresolvedIds": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "contextError": { "type": "string" }
+  },
+  "$defs": {
+    "note": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "elementIds", "body", "createdAt"],
+      "properties": {
+        "id": { "type": "string" },
+        "elementIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "body": { "type": "string" },
+        "createdAt": {
+          "type": "string",
+          "description": "RFC 3339 timestamp"
+        }
+      }
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type"],
+      "properties": {
+        "id": { "type": "string" },
+        "type": { "type": "string" },
+        "label": { "type": "string" },
+        "containerId": { "type": "string" }
+      }
+    }
+  }
+}

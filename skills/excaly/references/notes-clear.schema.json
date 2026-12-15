@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "excaly notes clear --json output",
+  "description": "Stdout JSON emitted by excaly v0.2 for `excaly notes clear <file> --json`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["notesFile", "cleared"],
+  "properties": {
+    "notesFile": { "type": "string" },
+    "cleared": { "type": "integer", "minimum": 0 }
+  }
+}

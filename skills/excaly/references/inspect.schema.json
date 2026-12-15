@@ -1,0 +1,239 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "excaly inspect --json output",
+  "description": "Stdout JSON emitted by excaly v0.2 for `excaly inspect <file> --json`. Contains exactly one of a notes array or notesError.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["notice", "file", "bounds", "counts", "frames", "nodes", "edges", "freehand"],
+  "oneOf": [
+    {
+      "required": ["notes"],
+      "properties": { "notes": { "$ref": "#/$defs/notes" } }
+    },
+    {
+      "required": ["notesError"],
+      "properties": { "notesError": { "$ref": "#/$defs/notesError" } }
+    }
+  ],
+  "properties": {
+    "notice": { "type": "string" },
+    "file": { "type": "string" },
+    "frameFilter": { "type": "string" },
+    "bounds": {
+      "anyOf": [
+        { "$ref": "#/$defs/bounds" },
+        { "type": "null" }
+      ]
+    },
+    "counts": { "$ref": "#/$defs/counts" },
+    "selection": { "$ref": "#/$defs/selection" },
+    "frames": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/frame" }
+    },
+    "nodes": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/node" }
+    },
+    "edges": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/edge" }
+    },
+    "freehand": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/freehand" }
+    },
+    "notes": { "$ref": "#/$defs/notes" },
+    "notesError": { "$ref": "#/$defs/notesError" }
+  },
+  "$defs": {
+    "notes": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/note" }
+    },
+    "notesError": { "type": "string" },
+    "bounds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y", "width", "height"],
+      "properties": {
+        "x": { "type": "integer" },
+        "y": { "type": "integer" },
+        "width": { "type": "integer" },
+        "height": { "type": "integer" }
+      }
+    },
+    "viewport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y", "width", "height", "zoom"],
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "width": { "type": "number" },
+        "height": { "type": "number" },
+        "zoom": { "type": "number" }
+      }
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["frames", "nodes", "edges", "freehand"],
+      "properties": {
+        "frames": { "type": "integer", "minimum": 0 },
+        "nodes": { "type": "integer", "minimum": 0 },
+        "edges": { "type": "integer", "minimum": 0 },
+        "freehand": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["selectedElementIds", "unresolvedIds", "viewport"],
+      "properties": {
+        "selectedElementIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "unresolvedIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "viewport": {
+          "anyOf": [
+            { "$ref": "#/$defs/viewport" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "frame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "bounds"],
+      "properties": {
+        "id": { "type": "string" },
+        "type": { "type": "string" },
+        "name": { "type": "string" },
+        "bounds": { "$ref": "#/$defs/bounds" },
+        "frameId": { "type": "string" },
+        "groupIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "bounds"],
+      "properties": {
+        "id": { "type": "string" },
+        "type": { "type": "string" },
+        "label": { "type": "string" },
+        "bounds": { "$ref": "#/$defs/bounds" },
+        "frameId": { "type": "string" },
+        "groupIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "fileId": { "type": "string" },
+        "link": { "type": "string" }
+      }
+    },
+    "edge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "bounds"],
+      "properties": {
+        "id": { "type": "string" },
+        "type": { "type": "string" },
+        "label": { "type": "string" },
+        "bounds": { "$ref": "#/$defs/bounds" },
+        "from": { "type": "string" },
+        "to": { "type": "string" },
+        "startArrowhead": { "type": "string" },
+        "endArrowhead": { "type": "string" },
+        "frameId": { "type": "string" },
+        "groupIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "link": { "type": "string" }
+      }
+    },
+    "nearbyTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "distance"],
+      "properties": {
+        "id": { "type": "string" },
+        "distance": { "type": "number" }
+      }
+    },
+    "freehand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "bounds", "overlaps", "nearby"],
+      "properties": {
+        "id": { "type": "string" },
+        "bounds": { "$ref": "#/$defs/bounds" },
+        "strokeColor": { "type": "string" },
+        "frameId": { "type": "string" },
+        "groupIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "isLoop": { "type": "boolean" },
+        "overlaps": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "nearby": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/nearbyTarget" }
+        }
+      }
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type"],
+      "properties": {
+        "id": { "type": "string" },
+        "type": { "type": "string" },
+        "label": { "type": "string" },
+        "containerId": { "type": "string" }
+      }
+    },
+    "note": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "elementIds", "body", "createdAt", "targets"],
+      "properties": {
+        "id": { "type": "string" },
+        "elementIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "body": { "type": "string" },
+        "createdAt": {
+          "type": "string",
+          "description": "RFC 3339 timestamp"
+        },
+        "targets": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/target" }
+        },
+        "unresolvedIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "excludedIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    }
+  }
+}

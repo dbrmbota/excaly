@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "excaly verify --json output",
+  "description": "Stdout JSON emitted by excaly v0.2 for `excaly verify <file|-> --json`. Shown for exit status 0 and 1; exit status 2 writes no stdout.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["diagnostics"],
+  "properties": {
+    "diagnostics": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/diagnostic" }
+    }
+  },
+  "$defs": {
+    "diagnostic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["severity", "rule", "elementIds", "message", "hint"],
+      "properties": {
+        "severity": {
+          "type": "string",
+          "enum": ["error", "warning"]
+        },
+        "rule": {
+          "type": "string",
+          "enum": [
+            "invalid-json",
+            "invalid-elements",
+            "invalid-element",
+            "invalid-id",
+            "duplicate-id",
+            "invalid-geometry",
+            "invalid-fractional-index",
+            "unordered-fractional-index"
+          ]
+        },
+        "elementIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "message": { "type": "string" },
+        "hint": { "type": "string" }
+      }
+    }
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "excaly notes list --json output",
+  "description": "Stdout JSON emitted by excaly v0.2 for `excaly notes list <file> --json`. Lists stored notes without projected diagram targets.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["notice", "file", "notes"],
+  "properties": {
+    "notice": { "type": "string" },
+    "file": { "type": "string" },
+    "notes": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/note" }
+    }
+  },
+  "$defs": {
+    "note": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "elementIds", "body", "createdAt"],
+      "properties": {
+        "id": { "type": "string" },
+        "elementIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "body": { "type": "string" },
+        "createdAt": {
+          "type": "string",
+          "description": "RFC 3339 timestamp"
+        }
+      }
+    }
+  }
+}
