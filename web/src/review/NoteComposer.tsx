@@ -122,7 +122,6 @@ export function NoteComposer({
         disabled={saving}
         onChange={(event) => onChangeBody(event.target.value)}
         placeholder="Describe what to change or verify..."
-        className="w-full rounded-[var(--border-radius-lg)] border border-[var(--color-border-outline-variant)]/75 bg-[var(--island-bg-color)] p-3 text-[15px] text-[var(--text-primary-color)] focus:border-[var(--color-primary)] focus:ring-1 focus:ring-[var(--color-primary)] focus:outline-none disabled:opacity-60"
       />
 
       {draft.validationError ? (

@@ -238,11 +238,11 @@ export function VerdictForm({
           <CleanTextarea
             ref={fallbackRef}
             readOnly
+            variant="compact"
             aria-label="Review text for manual copy"
             data-testid="verdict-copy-fallback"
             rows={5}
             value={copyState.text}
-            className="w-full rounded-[var(--border-radius-md)] border border-[var(--color-border-outline-variant)]/75 bg-[var(--island-bg-color)] p-2 font-mono text-xs text-[var(--text-primary-color)] focus:border-[var(--color-primary)] focus:outline-none"
           />
         </div>
       ) : null}
@@ -509,7 +509,6 @@ export function VerdictForm({
           value={draft.globalNote}
           onChange={(event) => onChangeGlobalNote(event.target.value)}
           placeholder="Optional summary for the agent..."
-          className="w-full rounded-[var(--border-radius-lg)] border border-[var(--color-border-outline-variant)]/75 bg-[var(--island-bg-color)] p-3 text-[15px] text-[var(--text-primary-color)] focus:border-[var(--color-primary)] focus:ring-1 focus:ring-[var(--color-primary)] focus:outline-none disabled:opacity-60"
         />
       </div>
 

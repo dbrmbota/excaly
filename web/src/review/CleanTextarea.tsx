@@ -9,6 +9,8 @@ import { useEffect, useRef, useState } from "react";
 interface CleanTextareaProps
   extends Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, "style"> {
   readonly ref?: Ref<HTMLTextAreaElement>;
+  readonly variant?: "default" | "compact";
+  readonly wrapperClassName?: string;
 }
 
 const MIN_TEXTAREA_HEIGHT_PX = 64;
@@ -26,7 +28,11 @@ function assignRef(
 
 export function CleanTextarea({
   ref,
+  variant = "default",
+  wrapperClassName = "",
   className = "",
+  disabled,
+  wrap = "soft",
   ...rest
 }: CleanTextareaProps): ReactElement {
   const innerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -78,15 +84,30 @@ export function CleanTextarea({
     window.addEventListener("pointercancel", cleanup);
   };
 
+  // Frame and rounding live on the overflow-hidden wrapper so textarea scrollbars
+  // stay flush to the edges without squaring off the outer rounded border.
+  const variantWrapperClasses =
+    variant === "compact"
+      ? "rounded-[var(--border-radius-md)] focus-within:border-[var(--color-primary)]"
+      : "rounded-[var(--border-radius-lg)] focus-within:border-[var(--color-primary)] focus-within:ring-1 focus-within:ring-[var(--color-primary)]";
+
+  const variantTextareaClasses =
+    variant === "compact" ? "p-2 font-mono text-xs" : "p-3 text-[15px]";
+
   return (
-    <div className="relative w-full">
+    <div
+      data-testid="textarea-wrapper"
+      className={`relative w-full overflow-hidden border border-[var(--color-border-outline-variant)]/75 bg-[var(--island-bg-color)] ${variantWrapperClasses} ${disabled ? "opacity-60" : ""} ${wrapperClassName}`.trim()}
+    >
       <textarea
         ref={(node) => {
           innerRef.current = node;
           assignRef(ref, node);
         }}
+        disabled={disabled}
+        wrap={wrap}
         style={heightPx !== null ? { height: `${heightPx}px` } : undefined}
-        className={`block resize-none ${className}`}
+        className={`block w-full resize-none overflow-x-hidden overflow-y-auto rounded-none border-0 bg-transparent whitespace-pre-wrap wrap-anywhere text-[var(--text-primary-color)] focus:outline-none disabled:cursor-not-allowed ${variantTextareaClasses} ${className}`.trim()}
         {...rest}
       />
       <div

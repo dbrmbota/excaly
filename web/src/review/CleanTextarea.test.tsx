@@ -15,4 +15,37 @@ describe("CleanTextarea", () => {
 
     expect(textarea.style.height).toBe("132px");
   });
+
+  it("wraps text inside a flush, overflow-hidden rounded wrapper", () => {
+    render(<CleanTextarea data-testid="clean-ta" rows={3} />);
+    const wrapper = screen.getByTestId("textarea-wrapper");
+    const textarea = screen.getByTestId("clean-ta") as HTMLTextAreaElement;
+
+    expect(wrapper).toHaveClass(
+      "overflow-hidden",
+      "rounded-[var(--border-radius-lg)]",
+      "border",
+    );
+    expect(wrapper.className).not.toMatch(/(?:^|\s)p[trblxy]?-/);
+    expect(textarea).toHaveClass(
+      "whitespace-pre-wrap",
+      "wrap-anywhere",
+      "overflow-x-hidden",
+      "overflow-y-auto",
+      "rounded-none",
+      "border-0",
+      "bg-transparent",
+      "p-3",
+    );
+    expect(textarea).toHaveAttribute("wrap", "soft");
+  });
+
+  it("supports compact variant styling", () => {
+    render(<CleanTextarea data-testid="clean-ta" variant="compact" rows={5} />);
+    const wrapper = screen.getByTestId("textarea-wrapper");
+    const textarea = screen.getByTestId("clean-ta");
+
+    expect(wrapper).toHaveClass("rounded-[var(--border-radius-md)]");
+    expect(textarea).toHaveClass("p-2", "font-mono", "text-xs");
+  });
 });
